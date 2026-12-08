@@ -634,6 +634,18 @@ first.  With =rexel-create-block-buffers= set to =nil= only such blocks
 get buffers.  =rexel-block-closed-functions= is called with the buffer
 of a block that closed, before the buffer is killed.
 
+A package that talks to Rex itself can use the control connection
+rexel keeps to a server.  HOST is the server's label as =rexel-host=
+returns it, =nil= for this machine's server; a server not connected to
+yet is connected to first.  =rex api list= and =rex api describe METHOD=
+show the methods.
+
+| Function or hook                               | Use                                                                                                                                                                                                                                                                                                                                                                                                 |
+|------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =(rexel-request METHOD PAYLOAD CALLBACK HOST)= | Call the Rex API METHOD, such as ="session.list"=, with PAYLOAD, an alist or =nil=.  CALLBACK gets the result and the error object, one of them =nil=, once; a connection that closes first, or that the request cannot be written to, gives an error whose code is ="connection_closed"=.  A PAYLOAD that cannot be encoded as JSON signals an error instead.  Without CALLBACK an error is shown. |
+| =(rexel-server-ready-p HOST)=                  | Non-nil while the connection to the server is open and welcomed.  It connects to nothing.                                                                                                                                                                                                                                                                                                           |
+| =rexel-event-functions=                        | Called with HOST and each event the server sends, an alist of its =type= and =payload=.                                                                                                                                                                                                                                                                                                             |
+
 * Customization
 
 | Option                                | Default                    | Meaning                                                      |

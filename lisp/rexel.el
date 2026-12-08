@@ -192,6 +192,15 @@ with nil none is."
 Each function is called with the buffer, which is killed after the hook.
 A block closes when its program ends and when a client closes it.")
 
+(defvar rexel-event-functions nil
+  "Abnormal hook run with each event a server sends on a control connection.
+Each function is called with the label of the server as `rexel-host'
+returns it, nil for this machine's, and the event as the server sent
+it: an alist with its `type', such as \"session_event\" or
+\"session_created\", and its `payload'.  It runs after rexel handled the
+event.  A connection receives the events of the sessions attached to
+it.")
+
 (defcustom rexel-undoable-close t
   "Whether `rexel-undo-close' can reopen a block closed from Emacs.
 The server then keeps a closed block's program running for about a minute,
@@ -263,6 +272,8 @@ CLIENT-ID is the client's ID from the welcome, or t if it had none, and
 nil unless the connection is open and welcomed.
 TOKEN is the reconnect token of the latest welcome.
 ON-READY are the callbacks to call with the connection at its next welcome.
+ON-FAIL is an alist from some of them to a function to call with no
+argument should the connection fail before that welcome.
 
 DELAY is non-nil from the loss of the connection until the next
 welcome, which then attaches the sessions again: the seconds the next
@@ -287,6 +298,8 @@ MOVING has a (BLOCK-ID . SESSION-ID) for each block whose tab
 `session.transfer_window' moves to that session, until its answer.
 BUSY has a session's ID once for each unanswered request of
 `rexel--busy-request' naming it.
+OWED are the IDs of the unanswered requests of `rexel-request', whose
+callbacks get an error object should the connection close first.
 
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
@@ -299,6 +312,8 @@ used for, see `rexel--connect-directory'."
   (blocks (make-hash-table :test #'equal))
   (numbers nil)
   (on-ready nil)
+  (on-fail nil)
+  (owed nil)
   (refresh-timers nil))
 
 (defvar rexel--conns nil
@@ -603,18 +618,45 @@ connection is watched itself, and a ping would only queue behind it."
   "Format a server ERR object."
   (format "%s (%s)" (alist-get 'message err) (alist-get 'code err)))
 
-(defun rexel--request (conn method payload &optional callback)
+(defun rexel--error-reporter (method)
+  "Return a callback for the answer to METHOD that shows an error as a message."
+  (lambda (_result err)
+    (when err
+      (message "rexel: %s: %s" method (rexel--error-string err)))))
+
+(defun rexel--closed-error (format-string &rest args)
+  "Return an error object saying that a connection closed.
+Its code is \"connection_closed\", and its message is FORMAT-STRING
+formatted with ARGS."
+  `((code . "connection_closed")
+    (message . ,(apply #'format-message format-string args))))
+
+(defun rexel--request (conn method payload &optional callback owed)
   "Call METHOD with PAYLOAD on CONN.
 CALLBACK receives the result and the error object, one of them nil.
-Without CALLBACK an error is shown as a message."
+Without CALLBACK an error is shown as a message.  With OWED it gets an
+error object also should CONN close before the answer, or should the
+request fail to be sent; without OWED that failure is signalled, and
+CALLBACK is not called."
   (let ((id (number-to-string (cl-incf (rexel--conn-next-id conn)))))
-    (puthash id (or callback
-                    (lambda (_result err)
-                      (when err
-                        (message "rexel: %s: %s" method (rexel--error-string err)))))
+    (puthash id (or callback (rexel--error-reporter method))
              (rexel--conn-pending conn))
-    (rexel--send conn `((type . "request") (id . ,id) (method . ,method)
-                        ,@(when payload `((payload . ,payload)))))))
+    (when owed
+      (push id (rexel--conn-owed conn)))
+    (condition-case err
+        (rexel--send conn `((type . "request") (id . ,id) (method . ,method)
+                            ,@(when payload `((payload . ,payload)))))
+      (error
+       (let ((callback (gethash id (rexel--conn-pending conn))))
+         (remhash id (rexel--conn-pending conn))
+         (setf (rexel--conn-owed conn) (delete id (rexel--conn-owed conn)))
+         (cond ((not owed) (signal (car err) (cdr err)))
+               ;; A close while writing took the callback and answered it.
+               (callback
+                (funcall callback nil
+                         (rexel--closed-error "Cannot send to %s: %s"
+                                              (rexel--conn-name conn)
+                                              (error-message-string err))))))))))
 
 (defun rexel--busy-request (conn sid method payload callback)
   "Call METHOD with PAYLOAD on CONN as `rexel--request' does.
@@ -638,9 +680,11 @@ An error is shown as a message, unless it says that the session is gone."
            ((equal (alist-get 'code err) "session_not_found"))
            (t (message "rexel: %s: %s" method (rexel--error-string err)))))))
 
-(defun rexel--connect (host callback)
+(defun rexel--connect (host callback &optional on-fail)
   "Call CALLBACK with a ready connection to HOST, opening one if needed.
-HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
+HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them.
+ON-FAIL, if given, is called with no argument instead of CALLBACK should
+the connection fail before its welcome."
   (let* ((label (car host))
          (endpoints (cdr host))
          (conn (seq-find (lambda (c) (equal (rexel--conn-endpoints c) endpoints))
@@ -653,6 +697,8 @@ HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
       (when label
         (message "rexel: connecting to %s..." label))
       (push callback (rexel--conn-on-ready conn))
+      (when on-fail
+        (push (cons callback on-fail) (rexel--conn-on-fail conn)))
       ;; Unless opening, or open and not yet welcomed.
       (unless (or (rexel--conn-forwarding conn)
                   (when-let* ((ws (rexel--conn-ws conn)))
@@ -666,7 +712,9 @@ HOST is a (LABEL . ENDPOINTS) pair as `rexel--hosts' returns them."
                         endpoints)
         (user-error "Rex server socket %s does not exist" (car endpoints)))
       (setq conn (rexel--make-conn :endpoints endpoints :host label
-                                   :on-ready (list callback)))
+                                   :on-ready (list callback)
+                                   :on-fail (and on-fail
+                                                 (list (cons callback on-fail)))))
       ;; The name lookup in the dial can block.
       (when label
         (message "rexel: connecting to %s..." label))
@@ -785,12 +833,18 @@ Once no session or callback waits for CONN, it is forgotten instead."
 
 (defun rexel--fail-waiters (conn)
   "Drop the callbacks waiting for CONN, saying it cannot be reached, and why.
+Those with an ON-FAIL function, see `rexel--connect', have it called.
 Return non-nil if there were any."
   (let ((failure (cl-shiftf (rexel--conn-failure conn) nil)))
     (when (rexel--conn-on-ready conn)
-      (setf (rexel--conn-on-ready conn) nil)
-      (message "rexel: cannot reach %s%s" (rexel--conn-name conn)
-               (if failure (concat ": " failure) ""))
+      (let ((callbacks (nreverse (cl-shiftf (rexel--conn-on-ready conn) nil)))
+            (on-fail (cl-shiftf (rexel--conn-on-fail conn) nil)))
+        (message "rexel: cannot reach %s%s" (rexel--conn-name conn)
+                 (if failure (concat ": " failure) ""))
+        (dolist (callback callbacks)
+          (when-let* ((fail (alist-get callback on-fail nil nil #'eq)))
+            (with-demoted-errors "rexel: %S"
+              (funcall fail)))))
       t)))
 
 (defun rexel--on-control-message (conn text)
@@ -822,7 +876,8 @@ Return non-nil if there were any."
                           (rexel--conn-name conn))
                  (rexel--reattach conn))
                (let ((callbacks (nreverse (rexel--conn-on-ready conn))))
-                 (setf (rexel--conn-on-ready conn) nil)
+                 (setf (rexel--conn-on-ready conn) nil
+                       (rexel--conn-on-fail conn) nil)
                  ;; An error would keep the callbacks after it waiting.
                  (dolist (callback callbacks)
                    (with-demoted-errors "rexel: %S"
@@ -834,48 +889,65 @@ Return non-nil if there were any."
        (let* ((id (alist-get 'id msg))
               (callback (gethash id (rexel--conn-pending conn))))
          (remhash id (rexel--conn-pending conn))
+         (setf (rexel--conn-owed conn) (delete id (rexel--conn-owed conn)))
          (when callback
            (funcall callback (alist-get 'payload msg) (alist-get 'error msg)))))
-      ("event" (rexel--on-event conn (alist-get 'payload msg))))))
+      ("event"
+       (let ((event (alist-get 'payload msg)))
+         (unwind-protect
+             (rexel--on-event conn event)
+           ;; An error would lose the events that follow.
+           (with-demoted-errors "rexel: rexel-event-functions: %S"
+             (run-hook-with-args 'rexel-event-functions
+                                 (rexel--conn-host conn) event))))))))
 
 (defun rexel--on-control-close (conn)
   "Redial CONN if sessions are attached to it, else forget it.
 Uploads fail either way, and so do downloads still waiting for their
 ticket.  Block streams run on their own connections and stay up while
 CONN redials; without sessions they end, and the buffers stay for
-reading until `rexel-attach' reuses them."
-  (pcase-dolist (`(,_sid . ,timer) (rexel--conn-refresh-timers conn))
-    (cancel-timer timer))
-  (setf (rexel--conn-refresh-timers conn) nil
-        (rexel--conn-client-id conn) nil
-        (rexel--conn-closing conn) nil
-        (rexel--conn-held conn) nil
-        (rexel--conn-busy conn) nil)
-  ;; The answer of a move went with the connection.  The view of whichever
-  ;; session has a block streams its closed buffer again.
-  (pcase-dolist (`(,bid . ,target) (cl-shiftf (rexel--conn-moving conn) nil))
-    (when-let* ((buf (rexel--stale-block-buffer bid)))
-      (setf (buffer-local-value 'rexel--session-id buf) target)))
-  (clrhash (rexel--conn-pending conn))
-  (rexel--fail-transfers conn)
-  (if (rexel--conn-sessions conn)
-      (progn
-        (setf (rexel--conn-revisions conn) nil)
-        (unless (or (rexel--fail-waiters conn) (rexel--conn-delay conn))
-          (message "rexel: connection to %s lost, reconnecting"
-                   (rexel--conn-name conn)))
-        (rexel--reconnect conn))
-    (rexel--forget-conn conn)
-    (dolist (buf (buffer-list))
-      (when (eq (buffer-local-value 'rexel--conn buf) conn)
-        (rexel--end-stream buf "control connection closed")
-        (rexel--forwards-close (rexel--buffer-forwards buf))
-        (with-current-buffer buf
-          (setq rexel--conn nil)
-          ;; A password typed now would go nowhere.
-          (ghostel-set-password-pid nil))))
-    (unless (rexel--fail-waiters conn)
-      (message "rexel: control connection to %s closed" (rexel--conn-name conn)))))
+reading until `rexel-attach' reuses them.  The unanswered requests of
+`rexel-request' get an error object."
+  (let ((owed (delq nil (mapcar (lambda (id) (gethash id (rexel--conn-pending conn)))
+                                (reverse (rexel--conn-owed conn))))))
+    (pcase-dolist (`(,_sid . ,timer) (rexel--conn-refresh-timers conn))
+      (cancel-timer timer))
+    (setf (rexel--conn-refresh-timers conn) nil
+          (rexel--conn-client-id conn) nil
+          (rexel--conn-closing conn) nil
+          (rexel--conn-held conn) nil
+          (rexel--conn-busy conn) nil
+          (rexel--conn-owed conn) nil)
+    ;; The answer of a move went with the connection.  The view of whichever
+    ;; session has a block streams its closed buffer again.
+    (pcase-dolist (`(,bid . ,target) (cl-shiftf (rexel--conn-moving conn) nil))
+      (when-let* ((buf (rexel--stale-block-buffer bid)))
+        (setf (buffer-local-value 'rexel--session-id buf) target)))
+    (clrhash (rexel--conn-pending conn))
+    (rexel--fail-transfers conn)
+    (if (rexel--conn-sessions conn)
+        (progn
+          (setf (rexel--conn-revisions conn) nil)
+          (unless (or (rexel--fail-waiters conn) (rexel--conn-delay conn))
+            (message "rexel: connection to %s lost, reconnecting"
+                     (rexel--conn-name conn)))
+          (rexel--reconnect conn))
+      (rexel--forget-conn conn)
+      (dolist (buf (buffer-list))
+        (when (eq (buffer-local-value 'rexel--conn buf) conn)
+          (rexel--end-stream buf "control connection closed")
+          (rexel--forwards-close (rexel--buffer-forwards buf))
+          (with-current-buffer buf
+            (setq rexel--conn nil)
+            ;; A password typed now would go nowhere.
+            (ghostel-set-password-pid nil))))
+      (unless (rexel--fail-waiters conn)
+        (message "rexel: control connection to %s closed" (rexel--conn-name conn))))
+    (dolist (callback owed)
+      (with-demoted-errors "rexel: %S"
+        (funcall callback nil (rexel--closed-error
+                               "The connection to %s closed before the answer"
+                               (rexel--conn-name conn)))))))
 
 (defvar rexel--exit-timeout 1
   "Seconds an exiting Emacs waits for a connection to take its close frame.")
@@ -2812,6 +2884,70 @@ after `rexel-block-closed-functions'."
             (setq rexel--opened t))
           (when callback
             (funcall callback buf))))))))
+
+(defun rexel--labelled-p (conn label)
+  "Return non-nil if CONN is to the server labelled LABEL.
+A nil LABEL is this machine's server."
+  (let ((host (rexel--conn-host conn)))
+    (if label
+        (and host (string= (downcase label) (downcase host)))
+      (null host))))
+
+(defun rexel--host-server (label)
+  "Return the server labelled LABEL as `rexel--connect' takes it.
+A nil LABEL is this machine's server.  A server connected to is taken
+from its connection, a ready one first, and another from
+`rexel--hosts'.  Signal a `user-error' for a server that is not listed."
+  (if-let* ((conn (or (seq-find (lambda (conn)
+                                  (and (rexel--ready-p conn)
+                                       (rexel--labelled-p conn label)))
+                                rexel--conns)
+                      (seq-find (lambda (conn) (rexel--labelled-p conn label))
+                                rexel--conns))))
+      (cons (rexel--conn-host conn) (rexel--conn-endpoints conn))
+    (rexel--host-labelled label)))
+
+(defun rexel-request (method payload &optional callback host)
+  "Call the Rex API METHOD with PAYLOAD on the server HOST.
+METHOD is a method name such as \"session.list\", and PAYLOAD an alist
+of its arguments or nil.  HOST is the label of the server as
+`rexel-host' returns it, nil for this machine's.  The server is
+connected to first, unless it is.
+
+CALLBACK is called once, with the result and the error object, one of
+them nil.  An error object is an alist with a `code' and a `message'.
+A connection that closes before the answer, or that cannot be made,
+gives one whose code is \"connection_closed\", and so does one the
+request cannot be written to.  Without CALLBACK an error is shown as a
+message.
+
+Signal an error for a server that is not listed or cannot be dialled,
+and for a PAYLOAD that cannot be encoded as JSON.  CALLBACK is then
+not called."
+  ;; Signal for a payload that is not JSON now, before the callback waits.
+  (ignore (json-serialize `((payload . ,payload))))
+  (let* ((callback (or callback (rexel--error-reporter method)))
+         (server (rexel--host-server host)))
+    (rexel--connect server
+                    (lambda (conn)
+                      (rexel--request conn method payload callback t))
+                    (lambda ()
+                      (funcall callback nil
+                               (rexel--closed-error
+                                "Cannot reach the Rex server %s"
+                                (or (car server) (cadr server))))))))
+
+(defun rexel-server-ready-p (&optional host)
+  "Return non-nil if the connection to the server HOST is open and welcomed.
+HOST is the label of the server as `rexel-host' returns it, nil for
+this machine's.  `rexel-request' then sends at once.  No connection is
+made."
+  (and (seq-some (lambda (conn)
+                   (and (rexel--labelled-p conn host)
+                        (rexel--ready-p conn)
+                        (websocket-openp (rexel--conn-ws conn))))
+                 rexel--conns)
+       t))
 
 (defun rexel-block-buffers ()
   "Return the block buffers, most recently selected first."

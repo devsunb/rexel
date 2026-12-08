@@ -15,6 +15,9 @@ All notable changes to this project will be documented in this file.
   a block in no tab.  With `rexel-create-block-buffers` set to `nil`
   only such blocks get buffers.  `rexel-block-closed-functions` runs
   before the buffer of a block that closed is killed.
+- `rexel-request` calls a Rex API method over rexel's connection to a
+  server, and `rexel-event-functions` gets each event a server sends.
+  `rexel-server-ready-p` tells whether a server's connection is ready.
 
 ### Fixed
 - A terminal no longer stays at the size of windows that shrank and grew

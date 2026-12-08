@@ -4416,6 +4416,235 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
           (should-not (rexel-block-buffer "lookup:none"))
           (should-not (rexel-block-buffer nil)))))))
 
+;;; API for other packages
+
+(defmacro rexel-test--with-api-conn (conn sent &rest body)
+  "Run BODY with CONN a ready connection to this machine's server.
+It is the only connection, and the objects sent on it collect in SENT."
+  (declare (indent 2))
+  `(let* ((,conn (rexel--make-conn
+                   :endpoints (list "none") :client-id t
+                   :ws (websocket-inner-create :conn nil :url "u"
+                                               :ready-state 'open)))
+          (rexel--conns (list ,conn))
+          (,sent nil))
+     (cl-letf (((symbol-function 'rexel--send)
+                (lambda (_conn object) (push object ,sent)))
+               ((symbol-function 'websocket-openp)
+                (lambda (ws) (eq 'open (websocket-ready-state ws))))
+               ((symbol-function 'rexel--hosts)
+                (lambda () (error "Servers looked up"))))
+       ,@body)))
+
+(defun rexel-test--answer (conn object payload &optional err)
+  "Answer the request OBJECT on CONN with PAYLOAD or the error ERR, as JSON."
+  (rexel--on-control-message
+   conn (json-serialize `((type . "response") (id . ,(alist-get 'id object))
+                         ,@(when payload `((payload . ,payload)))
+                         ,@(when err `((error . ,err)))))))
+
+(ert-deftest rexel-test-request-answers-callback ()
+  "`rexel-request' sends on the server's connection and passes the answer on."
+  (rexel-test--with-api-conn conn sent
+    (let ((got nil))
+      (rexel-request "session.list" nil
+                     (lambda (result err) (push (list result err) got)))
+      (rexel-request "session.create" '((label . "x"))
+                     (lambda (result err) (push (list result err) got)))
+      (let ((list (rexel-test--find "session.list" sent))
+            (create (rexel-test--find "session.create" sent)))
+        (should-not (assq 'payload list))
+        (should (equal '((label . "x")) (alist-get 'payload create)))
+        (should (= 2 (length (rexel--conn-owed conn))))
+        (rexel-test--answer conn list '((sessions . [])))
+        (rexel-test--answer conn create nil '((code . "bad_request") (message . "no")))
+        (should (equal '((nil ((code . "bad_request") (message . "no")))
+                         (((sessions . [])) nil))
+                       got))
+        (should-not (rexel--conn-owed conn))
+        ;; Without a callback an error is shown.
+        (let ((shown nil))
+          (cl-letf (((symbol-function 'message)
+                     (lambda (&rest args) (push (apply #'format args) shown))))
+            (rexel-request "session.destroy" nil)
+            (rexel-test--answer conn (rexel-test--find "session.destroy" sent)
+                                nil '((code . "conflict") (message . "busy"))))
+          (should (equal '("rexel: session.destroy: busy (conflict)") shown)))))))
+
+(ert-deftest rexel-test-request-unknown-server ()
+  "`rexel-request' signals for a server that is not listed."
+  (rexel-test--with-api-conn conn sent
+    (cl-letf (((symbol-function 'rexel--hosts) (lambda () '((nil "none")))))
+      (should-error (rexel-request "session.list" nil #'ignore "far")
+                    :type 'user-error)
+      (should-not sent))))
+
+(ert-deftest rexel-test-request-hears-of-close ()
+  "A close before the answer fails the requests of `rexel-request' alone."
+  (rexel-test--with-api-conn conn sent
+    (let ((got nil) (inner nil) (shown nil))
+      (rexel--request conn "session.view" nil (lambda (&rest args) (push args inner)))
+      (rexel-request "session.list" nil
+                     (lambda (result err) (push (list result err) got)))
+      (rexel-request "session.list" nil
+                     (lambda (_result _err) (error "Boom")))
+      (rexel-request "session.create" nil)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) shown))))
+        (rexel--on-control-close conn))
+      (should (= 1 (length got)))
+      (should-not (car (car got)))
+      (should (equal "connection_closed" (alist-get 'code (cadr (car got)))))
+      (should (stringp (alist-get 'message (cadr (car got)))))
+      (should-not inner)
+      (should-not (rexel--conn-owed conn))
+      (should (seq-find (lambda (s) (string-prefix-p "rexel: session.create: " s))
+                        shown)))))
+
+(ert-deftest rexel-test-request-hears-of-failed-dial ()
+  "A request waiting for a connection hears if it cannot be made."
+  (let* ((conn (rexel--make-conn :endpoints (list "none")))
+         (rexel--conns (list conn))
+         (sent nil)
+         (got nil))
+    (cl-letf (((symbol-function 'rexel--reconnect) #'ignore)
+              ((symbol-function 'rexel--send)
+               (lambda (_conn object) (push object sent))))
+      (rexel-request "session.list" nil (lambda (result err) (push (list result err) got)))
+      (push #'ignore (rexel--conn-on-ready conn))
+      (should-not sent)
+      (rexel--fail-waiters conn)
+      (should (equal "connection_closed" (alist-get 'code (cadr (car got)))))
+      (should (= 1 (length got)))
+      (should-not (rexel--conn-on-fail conn))
+      ;; Once welcomed the request is sent, and a later failure is not its.
+      (rexel-request "session.list" nil (lambda (result err) (push (list result err) got)))
+      (rexel--on-control-message conn rexel-test--control-welcome)
+      (should (rexel-test--find "session.list" sent))
+      (should-not (rexel--conn-on-fail conn))
+      (should (= 1 (length got))))))
+
+(ert-deftest rexel-test-event-functions ()
+  "Each event goes to `rexel-event-functions' after rexel handles it."
+  (rexel-test--with-api-conn conn sent
+    (setf (rexel--conn-host conn) "far")
+    (let* ((handled nil)
+           (got nil)
+           (text "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\",\"payload\":{\"session_id\":\"s1\"}}}")
+           (rexel-event-functions (list (lambda (&rest _) (error "Boom")))))
+      (cl-letf (((symbol-function 'rexel--on-event)
+                 (lambda (_conn event) (push event handled))))
+        (rexel--on-control-message conn text)
+        (setq rexel-event-functions
+              (list (lambda (host event)
+                      (push (list host event (length handled)) got))))
+        (rexel--on-control-message conn text))
+      (should-not sent)
+      (should (= 2 (length handled)))
+      (should (equal '(("far" ((type . "session_created")
+                               (payload . ((session_id . "s1"))))
+                        2))
+                     got)))))
+
+(ert-deftest rexel-test-server-ready-p ()
+  "A server is ready once its connection is open and welcomed."
+  (rexel-test--with-api-conn conn sent
+    (should (eq t (rexel-server-ready-p)))
+    (should-not (rexel-server-ready-p "far"))
+    (setf (rexel--conn-host conn) "Far")
+    (should (rexel-server-ready-p "far"))
+    (should-not (rexel-server-ready-p))
+    (setf (websocket-ready-state (rexel--conn-ws conn)) 'closed)
+    (should-not (rexel-server-ready-p "far"))
+    (setf (websocket-ready-state (rexel--conn-ws conn)) 'open
+          (rexel--conn-client-id conn) nil)
+    (should-not (rexel-server-ready-p "far"))
+    (should-not sent)))
+
+(ert-deftest rexel-test-request-hears-of-failed-send ()
+  "A request that cannot be written gets an error object once, and no signal."
+  (dolist (ready '(t nil))
+    (let* ((conn (rexel--make-conn
+                  :endpoints (list "none") :client-id ready
+                  :ws (websocket-inner-create :conn nil :url "u"
+                                              :ready-state 'open)))
+           (rexel--conns (list conn))
+           (sent nil)
+           (got nil))
+      (cl-letf (((symbol-function 'rexel--reconnect) #'ignore)
+                ((symbol-function 'websocket-openp)
+                 (lambda (ws) (eq 'open (websocket-ready-state ws))))
+                ((symbol-function 'rexel--send)
+                 (lambda (_conn object)
+                   (when (equal "session.list" (alist-get 'method object))
+                     (signal 'file-error '("Writing to process" "Broken pipe")))
+                   (push object sent)))
+                ((symbol-function 'message) #'ignore))
+        (rexel-request "session.list" nil
+                       (lambda (result err) (push (list 'list result err) got)))
+        (rexel-request "session.create" nil
+                       (lambda (result err) (push (list 'create result err) got)))
+        (unless ready
+          (should-not got)
+          (rexel--on-control-message conn rexel-test--control-welcome))
+        (should (equal '(list) (mapcar #'car got)))
+        (should-not (nth 1 (car got)))
+        (should (equal "connection_closed" (alist-get 'code (nth 2 (car got)))))
+        (should (string-match-p "Broken pipe" (alist-get 'message (nth 2 (car got)))))
+        (should (rexel-test--find "session.create" sent))
+        (should (= 1 (length (rexel--conn-owed conn))))
+        (should (= 1 (hash-table-count (rexel--conn-pending conn))))
+        (rexel--on-control-close conn)
+        (should (equal '(create list) (mapcar #'car got)))))))
+
+(ert-deftest rexel-test-request-hears-of-close-while-sending ()
+  "A close while a request is written answers it, and the failed write does not."
+  (rexel-test--with-api-conn conn sent
+    (let ((got nil))
+      (cl-letf (((symbol-function 'rexel--send)
+                 (lambda (conn _object)
+                   (rexel--on-control-close conn)
+                   (signal 'file-error '("Writing to process" "Broken pipe"))))
+                ((symbol-function 'message) #'ignore))
+        (rexel-request "session.list" nil
+                       (lambda (result err) (push (list result err) got))))
+      (should (= 1 (length got)))
+      (should (equal "connection_closed" (alist-get 'code (cadr (car got)))))
+      (should-not (rexel--conn-owed conn))
+      (should (hash-table-empty-p (rexel--conn-pending conn))))))
+
+(ert-deftest rexel-test-request-bad-payload ()
+  "A payload that is not JSON signals, and its callback is never called."
+  (rexel-test--with-api-conn conn sent
+    (let ((got nil))
+      (should-error (rexel-request "session.list" '((bad . some-symbol))
+                                   (lambda (&rest args) (push args got))))
+      (should-not sent)
+      (should-not (rexel--conn-owed conn))
+      (should (hash-table-empty-p (rexel--conn-pending conn)))
+      ;; Nor does it wait for a connection being made.
+      (setf (rexel--conn-client-id conn) nil)
+      (cl-letf (((symbol-function 'rexel--reconnect) #'ignore))
+        (should-error (rexel-request "session.list" '((bad . some-symbol))
+                                     (lambda (&rest args) (push args got)))))
+      (should-not (rexel--conn-on-ready conn))
+      (should-not (rexel--conn-on-fail conn))
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (rexel--on-control-close conn))
+      (should-not got))))
+
+(ert-deftest rexel-test-event-functions-after-handler-error ()
+  "An event rexel fails to handle still goes to `rexel-event-functions'."
+  (rexel-test--with-api-conn conn sent
+    (let* ((got nil)
+           (rexel-event-functions (list (lambda (_host event) (push event got)))))
+      (cl-letf (((symbol-function 'rexel--on-event)
+                 (lambda (&rest _) (error "Boom"))))
+        (should-error
+         (rexel--on-control-message
+          conn "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\"}}")))
+      (should (equal '(((type . "session_created"))) got)))))
+
 (ert-deftest rexel-test-report-exit ()
   "`rexel-report-exit' chooses which program exits are reported."
   (let (shown)
