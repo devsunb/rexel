@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
 - A terminal no longer stays at the size of windows that shrank and grew
   back before the server answered, as a popup that goes at once makes
   them.
+- A callback that signals an error when its connection is welcomed no
+  longer keeps the callbacks after it from being called.
 
 ## [0.7.0] — 2026-11-30
 

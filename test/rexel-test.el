@@ -501,6 +501,26 @@ Like ghostel, it asks in the buffer of its window, and nothing without SIZE."
   "Return the typed text in the write request OBJECT."
   (alist-get 'data (alist-get 'args (alist-get 'payload object))))
 
+(defconst rexel-test--control-welcome
+  (format "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"api_revision\":%d}"
+          rexel--api-revision)
+  "A welcome on the control connection.")
+
+(ert-deftest rexel-test-welcome-callback-error-spares-others ()
+  "A waiting callback that signals at the welcome keeps none after it waiting."
+  (let ((conn (rexel--make-conn :endpoints (list "none")))
+        (got nil)
+        (shown nil))
+    (cl-letf (((symbol-function 'message)
+               (lambda (&rest args) (push (apply #'format args) shown))))
+      (dolist (callback (list (lambda (_conn) (push 'first got))
+                              (lambda (_conn) (error "Boom"))
+                              (lambda (_conn) (push 'last got))))
+        (push callback (rexel--conn-on-ready conn)))
+      (rexel--on-control-message conn rexel-test--control-welcome)
+      (should (equal '(last first) got))
+      (should (seq-find (lambda (s) (string-match-p "Boom" s)) shown)))))
+
 (ert-deftest rexel-test-hello-carries-reconnect-token ()
   (rexel-test--with-fake-conn sent
     (setf (rexel--conn-token rexel--conn) "tok")

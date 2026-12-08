@@ -794,7 +794,10 @@ Return non-nil if there were any."
                  (rexel--reattach conn))
                (let ((callbacks (nreverse (rexel--conn-on-ready conn))))
                  (setf (rexel--conn-on-ready conn) nil)
-                 (dolist (callback callbacks) (funcall callback conn))))
+                 ;; An error would keep the callbacks after it waiting.
+                 (dolist (callback callbacks)
+                   (with-demoted-errors "rexel: %S"
+                     (funcall callback conn)))))
            (websocket-close (rexel--conn-ws conn))
            (message "rexel: server speaks %s revision %s, rexel needs %s revision %d; update Rex"
                     protocol revision "rex.control.v1" rexel--api-revision))))
