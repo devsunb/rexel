@@ -199,7 +199,22 @@ returns it, nil for this machine's, and the event as the server sent
 it: an alist with its `type', such as \"session_event\" or
 \"session_created\", and its `payload'.  It runs after rexel handled the
 event.  A connection receives the events of the sessions attached to
-it.")
+it, and those of every session while `rexel-watch-server' watches the
+server.")
+
+(defvar rexel-server-watched-functions nil
+  "Abnormal hook run when a watched server lists its sessions.
+See `rexel-watch-server'.  Each function is called with the label of
+the server as `rexel-host' returns it, nil for this machine's, and the
+sessions in the server's order, each an alist of `session_id' and
+`label'.  It runs once the watch begins and again whenever the
+connection is back after a close, when events may have been missed.")
+
+(defvar rexel-server-lost-functions nil
+  "Abnormal hook run when the connection to a watched server closes.
+Each function is called with the label of the server as `rexel-host'
+returns it, nil for this machine's.  The connection is redialled, and
+`rexel-server-watched-functions' runs once it is back.")
 
 (defcustom rexel-undoable-close t
   "Whether `rexel-undo-close' can reopen a block closed from Emacs.
@@ -301,10 +316,16 @@ BUSY has a session's ID once for each unanswered request of
 OWED are the IDs of the unanswered requests of `rexel-request', whose
 callbacks get an error object should the connection close first.
 
+WATCHED is an alist from each owner `rexel-watch-server' watches the
+server for to the event scope it asked for, non-nil while any does: the
+connection is then redialled also without sessions.  ALL-EVENTS is
+`asked' while a `session.attach_all' is unanswered, and t once the
+server sends every session's events, until the connection closes.
+
 TRAMP is the TRAMP prefix of the remote directory the server was last
 used for, see `rexel--connect-directory'."
   ws endpoints endpoint untried forwarding failure host client-id token timer
-  delay attaching closing held moving busy tramp
+  delay attaching closing held moving busy tramp watched all-events
   (next-id 0)
   (pending (make-hash-table :test #'equal))
   (sessions nil)
@@ -813,7 +834,8 @@ If it closed before a welcome, dial the endpoints not yet tried."
 
 (defun rexel--reconnect (conn)
   "Dial CONN again after its delay, doubling it up to 30 seconds.
-Once no session or callback waits for CONN, it is forgotten instead."
+Once no session or callback waits for CONN, and `rexel-watch-server'
+does not watch its server, it is forgotten instead."
   (let ((delay (or (rexel--conn-delay conn) 1)))
     (when (rexel--conn-timer conn)
       (cancel-timer (rexel--conn-timer conn)))
@@ -823,7 +845,8 @@ Once no session or callback waits for CONN, it is forgotten instead."
                        (lambda ()
                          (setf (rexel--conn-timer conn) nil)
                          (if (or (rexel--conn-sessions conn)
-                                 (rexel--conn-on-ready conn))
+                                 (rexel--conn-on-ready conn)
+                                 (rexel--conn-watched conn))
                              (condition-case nil
                                  (rexel--dial conn)
                                (error
@@ -870,11 +893,14 @@ Return non-nil if there were any."
                      (message "rexel: connected to %s" host))
                  (setf (rexel--conn-delay conn) nil)
                  (message "rexel: %s to %s"
-                          (if (alist-get 'resumed client)
+                          (if (or (alist-get 'resumed client)
+                                  (not (rexel--conn-sessions conn)))
                               "reconnected"
                             "re-attached as a new client")
                           (rexel--conn-name conn))
                  (rexel--reattach conn))
+               (when (rexel--conn-watched conn)
+                 (rexel--attach-all conn))
                (let ((callbacks (nreverse (rexel--conn-on-ready conn))))
                  (setf (rexel--conn-on-ready conn) nil
                        (rexel--conn-on-fail conn) nil)
@@ -902,13 +928,15 @@ Return non-nil if there were any."
                                  (rexel--conn-host conn) event))))))))
 
 (defun rexel--on-control-close (conn)
-  "Redial CONN if sessions are attached to it, else forget it.
+  "Redial CONN if sessions are attached to it or it is watched, else forget it.
 Uploads fail either way, and so do downloads still waiting for their
 ticket.  Block streams run on their own connections and stay up while
 CONN redials; without sessions they end, and the buffers stay for
 reading until `rexel-attach' reuses them.  The unanswered requests of
-`rexel-request' get an error object."
-  (let ((owed (delq nil (mapcar (lambda (id) (gethash id (rexel--conn-pending conn)))
+`rexel-request' get an error object, and `rexel-server-lost-functions'
+runs if `rexel-watch-server' watches the server and CONN was ready."
+  (let ((ready (rexel--conn-client-id conn))
+        (owed (delq nil (mapcar (lambda (id) (gethash id (rexel--conn-pending conn)))
                                 (reverse (rexel--conn-owed conn))))))
     (pcase-dolist (`(,_sid . ,timer) (rexel--conn-refresh-timers conn))
       (cancel-timer timer))
@@ -917,7 +945,8 @@ reading until `rexel-attach' reuses them.  The unanswered requests of
           (rexel--conn-closing conn) nil
           (rexel--conn-held conn) nil
           (rexel--conn-busy conn) nil
-          (rexel--conn-owed conn) nil)
+          (rexel--conn-owed conn) nil
+          (rexel--conn-all-events conn) nil)
     ;; The answer of a move went with the connection.  The view of whichever
     ;; session has a block streams its closed buffer again.
     (pcase-dolist (`(,bid . ,target) (cl-shiftf (rexel--conn-moving conn) nil))
@@ -925,7 +954,7 @@ reading until `rexel-attach' reuses them.  The unanswered requests of
         (setf (buffer-local-value 'rexel--session-id buf) target)))
     (clrhash (rexel--conn-pending conn))
     (rexel--fail-transfers conn)
-    (if (rexel--conn-sessions conn)
+    (if (or (rexel--conn-sessions conn) (rexel--conn-watched conn))
         (progn
           (setf (rexel--conn-revisions conn) nil)
           (unless (or (rexel--fail-waiters conn) (rexel--conn-delay conn))
@@ -947,7 +976,12 @@ reading until `rexel-attach' reuses them.  The unanswered requests of
       (with-demoted-errors "rexel: %S"
         (funcall callback nil (rexel--closed-error
                                "The connection to %s closed before the answer"
-                               (rexel--conn-name conn)))))))
+                               (rexel--conn-name conn)))))
+    (when (and ready (rexel--conn-watched conn))
+      ;; An error would keep the close from those after it.
+      (with-demoted-errors "rexel: rexel-server-lost-functions: %S"
+        (run-hook-with-args 'rexel-server-lost-functions
+                            (rexel--conn-host conn))))))
 
 (defvar rexel--exit-timeout 1
   "Seconds an exiting Emacs waits for a connection to take its close frame.")
@@ -1014,10 +1048,24 @@ them then.  Wait up to `rexel--exit-timeout' seconds for the server's answers."
                   (< (float-time) end))
         (accept-process-output nil 0.05)))))
 
+(defun rexel--foreign-session-p (conn sid)
+  "Return non-nil if CONN hears of session SID only as it hears of every one.
+That is a session neither attached to CONN nor being attached, without
+block buffers of CONN, on a connection `rexel-watch-server' had
+receive every session's events."
+  (and (rexel--conn-all-events conn)
+       (not (assoc sid (rexel--conn-sessions conn)))
+       (not (member sid (rexel--conn-attaching conn)))
+       (not (seq-some (lambda (buf)
+                        (eq (buffer-local-value 'rexel--conn buf) conn))
+                      (rexel--session-buffers sid)))))
+
 (defun rexel--on-event (conn event)
   "Handle EVENT received on CONN.
 Handlers must tolerate events that arrive before the `session.attach'
-response or repeat a change the view already has."
+response or repeat a change the view already has.  The end of a session
+CONN hears of only as it hears of every one, see
+`rexel--foreign-session-p', leaves the buffers of the session alone."
   (let ((payload (alist-get 'payload event)))
     (pcase (alist-get 'type event)
       ("session_event"
@@ -1045,9 +1093,13 @@ response or repeat a change the view already has."
               (rexel--schedule-view-refresh conn sid)))
            ("block_event"
             (rexel--on-block-event conn inner-payload))
-           ("session_destroyed" (rexel--forget-session conn sid)))))
+           ("session_destroyed"
+            (unless (rexel--foreign-session-p conn sid)
+              (rexel--forget-session conn sid))))))
       ("session_destroyed"
-       (rexel--forget-session conn (alist-get 'session_id payload))))))
+       (let ((sid (alist-get 'session_id payload)))
+         (unless (rexel--foreign-session-p conn sid)
+           (rexel--forget-session conn sid)))))))
 
 
 ;;; Watched writes
@@ -2936,6 +2988,101 @@ not called."
                                (rexel--closed-error
                                 "Cannot reach the Rex server %s"
                                 (or (car server) (cadr server))))))))
+
+(defconst rexel--event-scopes '("session" "all")
+  "The event scopes of `session.attach_all', each wider than the one before.
+\"session\" leaves out the events of blocks, such as a program's status,
+title or exit; \"all\" sends those and the clients' comings and goings.")
+
+(defun rexel--watch-scope (conn)
+  "Return the widest event scope the owners watching CONN asked for, or nil."
+  (let ((asked (mapcar #'cdr (rexel--conn-watched conn))))
+    (car (last (seq-filter (lambda (scope) (member scope asked))
+                           rexel--event-scopes)))))
+
+(defun rexel--attach-all (conn)
+  "Have CONN receive every session's events, if its server is watched.
+The server is asked for the widest scope of events an owner of the
+watch asked for.  Run `rexel-server-watched-functions' with the sessions
+the server answers with.  While a `session.attach_all' is unanswered,
+ask nothing; an owner that asked for a wider scope meanwhile has it
+asked for once the answer is in."
+  (when-let* ((scope (rexel--watch-scope conn))
+              ((not (eq (rexel--conn-all-events conn) 'asked))))
+    (let ((before (rexel--conn-all-events conn)))
+      (setf (rexel--conn-all-events conn) 'asked)
+      (rexel--request
+       conn "session.attach_all" `((event_scope . ,scope))
+       (lambda (result err)
+         (setf (rexel--conn-all-events conn) (if err before t))
+         (cond
+          (err (message "rexel: session.attach_all: %s"
+                        (rexel--error-string err)))
+          ((rexel--conn-watched conn)
+           ;; An error would keep the sessions from those after it.
+           (with-demoted-errors "rexel: rexel-server-watched-functions: %S"
+             (run-hook-with-args 'rexel-server-watched-functions
+                                 (rexel--conn-host conn)
+                                 (append (alist-get 'sessions result) nil)))
+           (when (member (rexel--watch-scope conn)
+                         (cdr (member scope rexel--event-scopes)))
+             (rexel--attach-all conn)))))))))
+
+(defun rexel-watch-server (&optional host owner scope)
+  "Receive the events of every session on the server HOST, joining none.
+HOST is the label of the server as `rexel-host' returns it, nil for
+this machine's.  The server is connected to first, unless it is.  The
+events go to `rexel-event-functions', and the sessions the server has
+to `rexel-server-watched-functions'.
+
+OWNER names who watches, `default' if nil, so that packages that watch
+the same server end their watches apart; see `rexel-unwatch-server'.
+SCOPE is the event scope OWNER needs: \"session\", the default, leaves
+out the events of blocks, and \"all\" sends them too, such as a
+program's status, title and exit.  The server sends the widest scope
+any owner asked for.
+
+The connection to a watched server is redialled whenever it closes,
+also with no session attached: `rexel-server-lost-functions' runs at
+the close, and `rexel-server-watched-functions' again once it is back.
+Calling this again asks for the sessions again, unless an earlier
+request for them is unanswered.  `rexel-unwatch-server' ends the watch.
+
+Signal an error for a server that is not listed or cannot be dialled,
+and for a SCOPE that is neither."
+  (setq owner (or owner 'default)
+        scope (or scope "session"))
+  (unless (member scope rexel--event-scopes)
+    (error "Unknown event scope %S" scope))
+  (let* ((server (rexel--host-server host))
+         (find (lambda ()
+                 (seq-find (lambda (conn)
+                             (equal (rexel--conn-endpoints conn) (cdr server)))
+                           rexel--conns)))
+         (conn (funcall find)))
+    (when conn
+      (setf (alist-get owner (rexel--conn-watched conn) nil nil #'equal) scope))
+    (rexel--connect server #'rexel--attach-all)
+    ;; A new connection is welcomed later, which asks for the events.
+    (unless conn
+      (when-let* ((conn (funcall find)))
+        (setf (alist-get owner (rexel--conn-watched conn) nil nil #'equal)
+              scope)))))
+
+(defun rexel-unwatch-server (&optional host owner)
+  "Stop watching the server HOST for OWNER, as `rexel-watch-server' began to.
+HOST is the label of the server as `rexel-host' returns it, nil for
+this machine's.  OWNER is the one given to `rexel-watch-server',
+`default' if nil; the watches of other owners go on.  Once no owner
+watches the server, the hooks of the watch run no more for it, and its
+connection is forgotten when it closes with no session attached.  Until
+then the server sends every session's events on it, in the scope it
+was last asked for."
+  (let ((owner (or owner 'default)))
+    (dolist (conn rexel--conns)
+      (when (rexel--labelled-p conn host)
+        (setf (alist-get owner (rexel--conn-watched conn) nil t #'equal)
+              nil)))))
 
 (defun rexel-server-ready-p (&optional host)
   "Return non-nil if the connection to the server HOST is open and welcomed.

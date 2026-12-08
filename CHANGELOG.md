@@ -18,6 +18,13 @@ All notable changes to this project will be documented in this file.
 - `rexel-request` calls a Rex API method over rexel's connection to a
   server, and `rexel-event-functions` gets each event a server sends.
   `rexel-server-ready-p` tells whether a server's connection is ready.
+- `rexel-watch-server` has a server send every session's events
+  without joining any, and keeps its connection redialled.
+  `rexel-server-watched-functions` gets its sessions and
+  `rexel-server-lost-functions` hears when its connection closes.
+  Packages watch a server apart, each as its own owner, and each asks
+  for the scope of events it needs: `"all"` adds the events of blocks,
+  such as a program's status, title and exit.
 
 ### Fixed
 - A terminal no longer stays at the size of windows that shrank and grew

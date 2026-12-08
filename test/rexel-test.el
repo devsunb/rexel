@@ -4546,6 +4546,173 @@ It is the only connection, and the objects sent on it collect in SENT."
                         2))
                      got)))))
 
+(ert-deftest rexel-test-watch-server ()
+  "A watched server lists its sessions, and its connection is redialled."
+  (rexel-test--with-api-conn conn sent
+    (let* ((watched nil) (lost nil) (dialled nil)
+           (rexel-server-watched-functions
+            (list (lambda (host sessions) (push (list host sessions) watched))))
+           (rexel-server-lost-functions (list (lambda (host) (push host lost)))))
+      (cl-letf (((symbol-function 'rexel--dial) (lambda (c) (push c dialled))))
+        (unwind-protect
+            (progn
+              (rexel-watch-server)
+              (rexel-watch-server)
+              (should (= 1 (rexel-test--count "session.attach_all" sent)))
+              (should (equal '((event_scope . "session"))
+                             (alist-get 'payload
+                                        (rexel-test--find "session.attach_all" sent))))
+              (rexel-test--answer
+               conn (rexel-test--find "session.attach_all" sent)
+               '((sessions . [((session_id . "s1") (label . "a"))
+                              ((session_id . "s2") (label . "b"))])))
+              (should (equal '((nil (((session_id . "s1") (label . "a"))
+                                     ((session_id . "s2") (label . "b")))))
+                             watched))
+              (should (eq t (rexel--conn-all-events conn)))
+              ;; Asking again gives the sessions again.
+              (rexel-watch-server)
+              (should (= 2 (rexel-test--count "session.attach_all" sent)))
+              (rexel-test--answer conn (rexel-test--find "session.attach_all" sent)
+                                  '((sessions . [])))
+              (should (equal '(nil nil) (car watched)))
+              ;; With no session attached the connection is redialled.
+              (rexel--on-control-close conn)
+              (should (equal '(nil) lost))
+              (should (memq conn rexel--conns))
+              (should-not (rexel--conn-all-events conn))
+              (should-not (rexel-server-ready-p))
+              (timer-event-handler (rexel--conn-timer conn))
+              (should (equal (list conn) dialled))
+              ;; A close before the welcome is no loss of a ready connection.
+              (rexel--on-control-close conn)
+              (should (equal '(nil) lost))
+              (timer-event-handler (rexel--conn-timer conn))
+              (should (= 2 (length dialled)))
+              (setq sent nil)
+              (rexel--on-control-message conn rexel-test--control-welcome)
+              (should (= 1 (rexel-test--count "session.attach_all" sent)))
+              (rexel-test--answer conn (car sent)
+                                  '((sessions . [((session_id . "s3") (label . "c"))])))
+              (should (equal '(nil (((session_id . "s3") (label . "c")))) (car watched)))
+              (should (= 3 (length watched)))
+              ;; Unwatched, it is forgotten at its close.
+              (rexel-unwatch-server)
+              (rexel--on-control-close conn)
+              (should (equal '(nil) lost))
+              (should-not (memq conn rexel--conns)))
+          (when (rexel--conn-timer conn)
+            (cancel-timer (rexel--conn-timer conn))))))))
+
+(ert-deftest rexel-test-watch-server-connects ()
+  "Watching a server not connected to asks for its events once welcomed."
+  (let ((rexel--conns nil)
+        (sent nil)
+        (watched nil))
+    (cl-letf (((symbol-function 'rexel--hosts) (lambda () '((nil "http://none"))))
+              ((symbol-function 'rexel--dial) #'ignore)
+              ((symbol-function 'rexel--send)
+               (lambda (_conn object) (push object sent))))
+      (let ((rexel-server-watched-functions
+             (list (lambda (host sessions) (push (cons host sessions) watched)))))
+        (rexel-watch-server)
+        (rexel-watch-server)
+        (let ((conn (car rexel--conns)))
+          (unwind-protect
+              (progn
+                (should (= 1 (length rexel--conns)))
+                (should (rexel--conn-watched conn))
+                (should-not sent)
+                (rexel--on-control-message conn rexel-test--control-welcome)
+                (should (= 1 (rexel-test--count "session.attach_all" sent)))
+                (rexel-test--answer conn (car sent) '((sessions . [])))
+                (should (equal '((nil)) watched)))
+            ;; The stub opened no WebSocket, so the second call redials.
+            (when (rexel--conn-timer conn)
+              (cancel-timer (rexel--conn-timer conn)))))))))
+
+(ert-deftest rexel-test-unwatched-hooks-stay-quiet ()
+  "An answer that comes after `rexel-unwatch-server' runs no hook."
+  (rexel-test--with-api-conn conn sent
+    (let* ((watched nil)
+           (rexel-server-watched-functions
+            (list (lambda (&rest args) (push args watched)))))
+      (rexel-watch-server)
+      (rexel-unwatch-server "far")
+      (should (rexel--conn-watched conn))
+      (rexel-unwatch-server)
+      (rexel-test--answer conn (car sent) '((sessions . [])))
+      (should-not watched))))
+
+(ert-deftest rexel-test-watch-server-owners ()
+  "Each owner ends its own watch; the last one to end it ends the watch."
+  (rexel-test--with-api-conn conn sent
+    (let* ((watched nil) (lost nil)
+           (rexel-server-watched-functions
+            (list (lambda (host _sessions) (push host watched))))
+           (rexel-server-lost-functions (list (lambda (host) (push host lost)))))
+      (cl-letf (((symbol-function 'rexel--dial) #'ignore))
+        (unwind-protect
+            (progn
+              (rexel-watch-server nil 'layout)
+              (rexel-test--answer conn (car sent) '((sessions . [])))
+              (rexel-watch-server nil 'table "all")
+              (rexel-test--answer conn (car sent) '((sessions . [])))
+              (should (equal '(nil nil) watched))
+              ;; The layout's end leaves the table's watch on.
+              (rexel-unwatch-server nil 'layout)
+              (should (equal '((table . "all")) (rexel--conn-watched conn)))
+              ;; Its connection is redialled, and asked for every event.
+              (rexel--on-control-close conn)
+              (should (equal '(nil) lost))
+              (should (memq conn rexel--conns))
+              (setq sent nil)
+              (rexel--on-control-message conn rexel-test--control-welcome)
+              (should (equal '((event_scope . "all"))
+                             (alist-get 'payload (car sent))))
+              (rexel-test--answer conn (car sent) '((sessions . [])))
+              (should (= 3 (length watched)))
+              ;; An owner that never watched ends nothing.
+              (rexel-unwatch-server)
+              (should (rexel--conn-watched conn))
+              (rexel-unwatch-server nil 'table)
+              (should-not (rexel--conn-watched conn))
+              (rexel--on-control-close conn)
+              (should (equal '(nil) lost))
+              (should-not (memq conn rexel--conns)))
+          (when (rexel--conn-timer conn)
+            (cancel-timer (rexel--conn-timer conn))))))))
+
+(ert-deftest rexel-test-watch-server-scope ()
+  "The server is asked for the widest scope an owner asked for."
+  (rexel-test--with-api-conn conn sent
+    (let ((rexel-server-watched-functions nil))
+      (should-error (rexel-watch-server nil 'table "blocks"))
+      (should-not sent)
+      (should-not (rexel--conn-watched conn))
+      (rexel-watch-server nil 'table "all")
+      (should (equal '((event_scope . "all")) (alist-get 'payload (car sent))))
+      (rexel-test--answer conn (car sent) '((sessions . [])))
+      ;; A narrower owner asks again, still for every event.
+      (rexel-watch-server nil 'layout)
+      (should (= 2 (rexel-test--count "session.attach_all" sent)))
+      (should (equal '((event_scope . "all")) (alist-get 'payload (car sent))))
+      (rexel-test--answer conn (car sent) '((sessions . [])))
+      ;; A wider scope asked for while an answer is out is asked for after it.
+      (rexel-unwatch-server nil 'table)
+      (rexel-watch-server nil 'layout)
+      (should (equal '((event_scope . "session"))
+                     (alist-get 'payload (car sent))))
+      (let ((narrow (car sent)))
+        (rexel-watch-server nil 'table "all")
+        (should (= 3 (rexel-test--count "session.attach_all" sent)))
+        (rexel-test--answer conn narrow '((sessions . []))))
+      (should (= 4 (rexel-test--count "session.attach_all" sent)))
+      (should (equal '((event_scope . "all")) (alist-get 'payload (car sent))))
+      (rexel-test--answer conn (car sent) '((sessions . [])))
+      (should (= 4 (rexel-test--count "session.attach_all" sent)))
+      (should (eq t (rexel--conn-all-events conn))))))
+
 (ert-deftest rexel-test-server-ready-p ()
   "A server is ready once its connection is open and welcomed."
   (rexel-test--with-api-conn conn sent
@@ -4560,6 +4727,35 @@ It is the only connection, and the objects sent on it collect in SENT."
           (rexel--conn-client-id conn) nil)
     (should-not (rexel-server-ready-p "far"))
     (should-not sent)))
+
+(ert-deftest rexel-test-watching-leaves-other-sessions ()
+  "The end of a session heard of only by watching kills none of its buffers."
+  (dolist (event (list '((type . "session_destroyed")
+                         (payload . ((session_id . "k"))))
+                       '((type . "session_event")
+                         (payload . ((session_id . "k")
+                                     (event . ((type . "session_destroyed"))))))))
+    (pcase-dolist (`(,all-events ,attached ,attaching ,own ,kept)
+                   '((nil nil nil nil nil) (t nil nil nil t) (t t nil nil nil)
+                     (t nil t nil nil) (t nil nil t nil)))
+      (let ((conn (rexel--make-conn :endpoints (list "none") :client-id t
+                                    :all-events all-events))
+            (buf (generate-new-buffer "rexel-test-stale")))
+        (unwind-protect
+            (progn
+              (with-current-buffer buf
+                (setq rexel--session-id "k"
+                      rexel--conn (and own conn)))
+              (when attaching
+                (push "k" (rexel--conn-attaching conn)))
+              (when attached
+                (setf (alist-get "k" (rexel--conn-sessions conn) nil nil #'equal)
+                      "work"))
+              (rexel--on-event conn event)
+              (should (eq kept (buffer-live-p buf)))
+              (should-not (assoc "k" (rexel--conn-sessions conn))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
 
 (ert-deftest rexel-test-request-hears-of-failed-send ()
   "A request that cannot be written gets an error object once, and no signal."
@@ -4644,6 +4840,32 @@ It is the only connection, and the objects sent on it collect in SENT."
          (rexel--on-control-message
           conn "{\"type\":\"event\",\"payload\":{\"type\":\"session_created\"}}")))
       (should (equal '(((type . "session_created"))) got)))))
+
+(ert-deftest rexel-test-reconnect-message ()
+  "A connection back after a drop says whether it attached its sessions anew."
+  (rexel-test--with-api-conn conn sent
+    (let ((shown nil)
+          (resumed (format "{\"type\":\"welcome\",\"protocol\":\"rex.control.v1\",\"api_revision\":%d,\"client\":{\"id\":\"c\",\"resumed\":true}}"
+                           rexel--api-revision)))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (&rest args) (push (apply #'format args) shown))))
+        (pcase-dolist (`(,sessions ,welcome ,said)
+                       `((nil ,rexel-test--control-welcome
+                               "rexel: reconnected to none")
+                          ((("s1" . "work")) ,rexel-test--control-welcome
+                           "rexel: re-attached as a new client to none")
+                          ((("s1" . "work")) ,resumed
+                           "rexel: reconnected to none")))
+          (setf (rexel--conn-client-id conn) nil
+                (rexel--conn-delay conn) 2
+                (rexel--conn-watched conn) (and (null sessions)
+                                                '((default . "session")))
+                (rexel--conn-all-events conn) nil
+                (rexel--conn-sessions conn) sessions
+                shown nil)
+          (rexel--on-control-message conn welcome)
+          (should (equal (list said) shown))
+          (should-not (rexel--conn-delay conn)))))))
 
 (ert-deftest rexel-test-report-exit ()
   "`rexel-report-exit' chooses which program exits are reported."

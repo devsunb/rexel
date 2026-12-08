@@ -643,8 +643,25 @@ show the methods.
 | Function or hook                               | Use                                                                                                                                                                                                                                                                                                                                                                                                 |
 |------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =(rexel-request METHOD PAYLOAD CALLBACK HOST)= | Call the Rex API METHOD, such as ="session.list"=, with PAYLOAD, an alist or =nil=.  CALLBACK gets the result and the error object, one of them =nil=, once; a connection that closes first, or that the request cannot be written to, gives an error whose code is ="connection_closed"=.  A PAYLOAD that cannot be encoded as JSON signals an error instead.  Without CALLBACK an error is shown. |
+| =(rexel-watch-server HOST OWNER SCOPE)=        | Have the server send every session's events, joining no session.  Its connection is then redialled whenever it closes.  OWNER, =default= if =nil=, tells watches apart; SCOPE is ="session"= (the default), which leaves out the events of blocks, or ="all"=, which sends a program's status, title and exit too.  The server sends the widest scope any owner asked for.                           |
+| =(rexel-unwatch-server HOST OWNER)=            | End OWNER's watch.  The watch ends once no owner watches the server.                                                                                                                                                                                                                                                                                                                                |
 | =(rexel-server-ready-p HOST)=                  | Non-nil while the connection to the server is open and welcomed.  It connects to nothing.                                                                                                                                                                                                                                                                                                           |
 | =rexel-event-functions=                        | Called with HOST and each event the server sends, an alist of its =type= and =payload=.                                                                                                                                                                                                                                                                                                             |
+| =rexel-server-watched-functions=               | Called with HOST and the sessions of a watched server, each an alist of =session_id= and =label=, when the watch begins and whenever its connection is back.                                                                                                                                                                                                                                        |
+| =rexel-server-lost-functions=                  | Called with HOST when the connection to a watched server closes.                                                                                                                                                                                                                                                                                                                                    |
+
+#+begin_src emacs-lisp
+;; Follow the sessions of this machine's server.
+(add-hook 'rexel-server-watched-functions
+          (lambda (_host sessions)
+            (message "Rex has %d sessions" (length sessions))))
+(add-hook 'rexel-event-functions
+          (lambda (_host event)
+            (when (equal (alist-get 'type event) "session_created")
+              (message "New Rex session %s"
+                       (alist-get 'label (alist-get 'session (alist-get 'payload event)))))))
+(rexel-watch-server)
+#+end_src
 
 * Customization
 
