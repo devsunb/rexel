@@ -627,6 +627,13 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
               (rexel-block-buffers)))
 #+end_src
 
+A package that keeps its own list of terminals can take one block at a
+time: =(rexel-open-block SESSION-ID BLOCK-ID BUFFER HOST)= makes a buffer
+the terminal of a block, also of one in no tab, and attaches the session
+first.  With =rexel-create-block-buffers= set to =nil= only such blocks
+get buffers.  =rexel-block-closed-functions= is called with the buffer
+of a block that closed, before the buffer is killed.
+
 * Customization
 
 | Option                                | Default                    | Meaning                                                      |
@@ -639,6 +646,7 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-session-label-function=        | =nil=                      | Rewrites the label given to =rexel-new-session=              |
 | =rexel-buffer-name-function=          | =rexel-buffer-name-by-tab= | Names a block buffer, see [[*Sessions][Sessions]]                           |
 | =rexel-kill-buffer-action=            | =close=                    | What killing a block buffer does: =close=, =keep= or =ask=   |
+| =rexel-create-block-buffers=          | =t=                        | Make a buffer for each block in a tab of an attached session |
 | =rexel-focus-selected-block=          | =t=                        | Focus a block on the server when its window is selected      |
 | =rexel-report-exit=                   | =t=                        | Which program exits the echo area reports (=failure=, =nil=) |
 | =rexel-undoable-close=                | =t=                        | Let =rexel-undo-close= reopen a block for a minute           |

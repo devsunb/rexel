@@ -11,6 +11,10 @@ All notable changes to this project will be documented in this file.
 - `rexel-focus-selected-block` set to `nil` keeps a selected window from
   focusing its block on the server, so the Rex app's active tab stays
   where it was.
+- `rexel-open-block` makes a buffer the terminal of one block, also of
+  a block in no tab.  With `rexel-create-block-buffers` set to `nil`
+  only such blocks get buffers.  `rexel-block-closed-functions` runs
+  before the buffer of a block that closed is killed.
 
 ### Fixed
 - A terminal no longer stays at the size of windows that shrank and grew

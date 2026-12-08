@@ -163,6 +163,12 @@ running."
                  (const :tag "Keep the block running" keep)
                  (const :tag "Ask" ask)))
 
+(defcustom rexel-create-block-buffers t
+  "Whether attaching to a session makes a buffer for each of its blocks.
+With nil a block gets a buffer only from `rexel-open-block', and the
+buffers of a session's other blocks are made by no view of it."
+  :type 'boolean)
+
 (defcustom rexel-focus-selected-block t
   "Whether selecting a window that shows a block focuses it on the server.
 The focused block's tab becomes the active one in the other Rex clients,
@@ -180,6 +186,11 @@ with nil none is."
   :type '(choice (const :tag "Every exit" t)
                  (const :tag "Only a status other than 0" failure)
                  (const :tag "None" nil)))
+
+(defvar rexel-block-closed-functions nil
+  "Abnormal hook run when a block with a buffer closed on the server.
+Each function is called with the buffer, which is killed after the hook.
+A block closes when its program ends and when a client closes it.")
 
 (defcustom rexel-undoable-close t
   "Whether `rexel-undo-close' can reopen a block closed from Emacs.
@@ -948,7 +959,11 @@ response or repeat a change the view already has."
                                     (rexel--conn-held conn)))
             (when-let* ((buf (gethash (alist-get 'block_id inner-payload)
                                       (rexel--conn-blocks conn)))
+                        ((buffer-live-p buf))
                         ((equal sid (buffer-local-value 'rexel--session-id buf))))
+              ;; An error would lose the events that follow.
+              (with-demoted-errors "rexel: rexel-block-closed-functions: %S"
+                (run-hook-with-args 'rexel-block-closed-functions buf))
               (rexel--discard-buffer buf))
             (rexel--forward-block-closed conn (alist-get 'block_id inner-payload))
             (when rexel-destroy-empty-sessions
@@ -1132,6 +1147,10 @@ Nil until the answer to `data.connect'.")
 
 (defvar-local rexel--owner nil
   "ID of the client that owns this block and so sizes it, nil when none does.")
+
+(defvar-local rexel--opened nil
+  "Non-nil in a buffer `rexel-open-block' made.
+No view of the session kills it: its block may be outside of every tab.")
 
 (defvar-local rexel--stale-prompt nil
   "The value of `ghostel-last-prompt' when the shell last execed.
@@ -1667,16 +1686,20 @@ one being moved neither gets nor loses one."
               revision)
         (setf (alist-get sid (rexel--conn-sessions conn) nil nil #'equal)
               (alist-get 'label view))
-        (pcase-dolist (`(,bid . ,_) names)
-          (unless (or (member bid (rexel--conn-closing conn))
-                      (assoc bid (rexel--conn-moving conn)))
-            (rexel--ensure-block-buffer conn sid bid)))
+        (when rexel-create-block-buffers
+          (pcase-dolist (`(,bid . ,_) names)
+            (unless (or (member bid (rexel--conn-closing conn))
+                        (assoc bid (rexel--conn-moving conn)))
+              (rexel--ensure-block-buffer conn sid bid))))
+        (rexel--restream-opened conn sid names)
         (dolist (buf (rexel--session-buffers sid))
           (with-current-buffer buf
             (cond ((assoc rexel--block-id names)
                    (setq rexel--owner (rexel--view-block-owner
                                        view rexel--block-id))
                    (force-mode-line-update))
+                  ;; Its `block_closed' event tells when the block ends.
+                  (rexel--opened)
                   ((not (assoc rexel--block-id (rexel--conn-moving conn)))
                    (rexel--discard-buffer buf)))))
         ;; Buffers that trade names: the first pass frees the names the
@@ -1688,6 +1711,45 @@ one being moved neither gets nor loses one."
               (with-current-buffer buf
                 (setq rexel--block-name name)
                 (ghostel-update-buffer-name)))))))))
+
+(defun rexel--restreamable-p (buf conn)
+  "Return non-nil if BUF is a `rexel-open-block' buffer whose stream ended.
+Its block is streamed on CONN, or on no connection any more.  A block
+being closed or moved on CONN is left alone."
+  (and (buffer-live-p buf)
+       (with-current-buffer buf
+         (and rexel--opened
+              (eq rexel--data-state 'closed)
+              (memq rexel--conn (list nil conn))
+              (not (member rexel--block-id (rexel--conn-closing conn)))
+              (not (assoc rexel--block-id (rexel--conn-moving conn)))))))
+
+(defun rexel--restream-opened (conn sid names)
+  "Stream the blocks of session SID on CONN into their ended opened buffers.
+No view makes a buffer of `rexel-open-block' again, so a stream that
+ended, as when the server restarted, begins anew here.  NAMES are the
+\(BLOCK-ID . NAME) of the blocks in the session's tabs.  A block outside
+of every tab is streamed once the server's `session.list_blocks' still
+has it; a buffer whose block it lacks stays as it is."
+  (let ((outside nil))
+    (dolist (buf (rexel--session-buffers sid))
+      (when (rexel--restreamable-p buf conn)
+        (let ((bid (buffer-local-value 'rexel--block-id buf)))
+          (if (assoc bid names)
+              (rexel--attach-block-buffer conn sid bid buf)
+            (push buf outside)))))
+    (when outside
+      (rexel--session-request
+       conn sid "session.list_blocks"
+       (lambda (result)
+         (let ((listed (mapcar (lambda (block) (alist-get 'block_id block))
+                               (alist-get 'blocks result))))
+           (dolist (buf outside)
+             (when-let* (((rexel--restreamable-p buf conn))
+                         ((assoc sid (rexel--conn-sessions conn)))
+                         (bid (buffer-local-value 'rexel--block-id buf))
+                         ((member bid listed)))
+               (rexel--attach-block-buffer conn sid bid buf)))))))))
 
 (defun rexel--annotation ()
   "Return the state of this block's stream unless it is live.
@@ -2164,12 +2226,16 @@ The stream is forgotten before the close, so that
 (defun rexel--restart-stream (buf reason)
   "End BUF's stream for REASON and have its block streamed afresh.
 While the control connection is up and the block still exists, the next
-view refresh streams the block into BUF again."
+view refresh streams the block into BUF again.  A buffer of
+`rexel-open-block' stays the block's buffer: no view kills it, and its
+block's `block_closed' event, which a block closed undoably sends only
+once it is freed, has to find it."
   (with-current-buffer buf
     (rexel--end-stream buf reason)
     (when (and (rexel--ready-p rexel--conn)
                (eq (gethash rexel--block-id (rexel--conn-blocks rexel--conn)) buf))
-      (remhash rexel--block-id (rexel--conn-blocks rexel--conn))
+      (unless rexel--opened
+        (remhash rexel--block-id (rexel--conn-blocks rexel--conn)))
       (rexel--schedule-view-refresh rexel--conn rexel--session-id))))
 
 (defun rexel--on-data-close (buf stream)
@@ -2695,6 +2761,57 @@ stream is being opened or resumed, and once it has ended.  Typing and
 uploads need the server's control connection instead, which is redialled
 without ending the stream."
   (eq (rexel--buffer-value 'rexel--data-state buffer) 'live))
+
+(defun rexel--host-labelled (label)
+  "Return the server labelled LABEL as `rexel--hosts' lists it.
+A nil LABEL is this machine's server.  Signal a `user-error' for a
+server that is not listed."
+  (or (seq-find (lambda (host)
+                  (if label
+                      (and (car host)
+                           (string= (downcase label) (downcase (car host))))
+                    (null (car host))))
+                (rexel--hosts))
+      (user-error (if label "No Rex server labelled %s" "No Rex server runs on this machine")
+                  label)))
+
+(defun rexel-open-block (session-id block-id &optional buffer host callback)
+  "Make a buffer the terminal of block BLOCK-ID in session SESSION-ID.
+BUFFER is a buffer to turn into the terminal, or the name of a new one;
+by default a new buffer is named after the end of BLOCK-ID.  HOST is the
+label of the block's server as `rexel-host' returns it, nil for this
+machine's.
+
+The server is connected to and the session attached to first, unless
+they are: the terminal is made after their answers, and CALLBACK, if
+given, is then called with the block's buffer.  A block that has a
+streaming buffer keeps it, and BUFFER is left as it is; CALLBACK gets
+the buffer the block has.
+
+This is how a block outside of every tab gets a buffer, and how any
+block does when `rexel-create-block-buffers' is nil.  No view of the
+session kills a buffer made here.  It is killed when its block closes,
+after `rexel-block-closed-functions'."
+  (rexel--connect
+   (rexel--host-labelled host)
+   (lambda (conn)
+     (rexel--with-session
+      conn session-id
+      (lambda (_view)
+        (let ((buf (gethash block-id (rexel--conn-blocks conn))))
+          (unless (and (buffer-live-p buf)
+                       (not (eq (buffer-local-value 'rexel--data-state buf)
+                                'closed)))
+            (setq buf (rexel--attach-block-buffer
+                       conn session-id block-id
+                       (or (and (buffer-live-p buf) buf)
+                           buffer
+                           (rexel--buffer-name conn session-id
+                                               (substring block-id -6))))))
+          (with-current-buffer buf
+            (setq rexel--opened t))
+          (when callback
+            (funcall callback buf))))))))
 
 (defun rexel-block-buffers ()
   "Return the block buffers, most recently selected first."

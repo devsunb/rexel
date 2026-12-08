@@ -219,6 +219,37 @@
             (should (eq (null resume)
                         (eq buf (gethash "b" (rexel--conn-blocks conn)))))))))))
 
+(ert-deftest rexel-test-refused-resume-leaves-opened-buffer-to-block-closed ()
+  "A refused RESUME leaves an opened buffer to its block's `block_closed'.
+A client that closes the block undoably ends its streams at once, and
+the server sends `block_closed' only once the block is freed."
+  (rexel-test--with-fake-conn _sent
+    (let ((conn rexel--conn)
+          (buf (current-buffer))
+          (rexel-create-block-buffers nil)
+          closed
+          refreshed)
+      (rexel-test--with-attached-block conn
+        (setq rexel--opened t)
+        (cl-letf (((symbol-function 'rexel--schedule-view-refresh)
+                   (lambda (_conn sid) (push sid refreshed)))
+                  ((symbol-function 'websocket-send) #'ignore))
+          (let* ((ws (rexel-test--ws))
+                 (stream (rexel--make-stream :ws ws :resume 'live)))
+            (setf (websocket-on-close ws)
+                  (lambda (_ws) (rexel--on-data-close buf stream)))
+            (setq rexel--data-state 'welcome
+                  rexel--stream stream)
+            (rexel--on-welcome (unibyte-string #x82 3))
+            (should (eq rexel--data-state 'closed))
+            (should (equal '("s") refreshed))
+            (should (eq buf (gethash rexel--block-id (rexel--conn-blocks conn))))
+            (let ((rexel-block-closed-functions
+                   (list (lambda (b) (push b closed)))))
+              (rexel--on-event conn (rexel-test--block-closed "s" "block:123456")))
+            (should (equal (list buf) closed))
+            (should-not (buffer-live-p buf))))))))
+
 (ert-deftest rexel-test-control-welcome-checks-revision ()
   (pcase-dolist (`(,protocol ,revision ,ok)
                  `(("rex.control.v1" ,rexel--api-revision t)
@@ -3557,6 +3588,116 @@ The view of whichever session has the block streams the buffer again."
           (remove-hook 'kill-buffer-query-functions #'rexel--kill-buffer-query t))
         (kill-buffer buf))
       (should (eq closes (and (rexel-test--find "block.close" sent) t))))))
+
+(ert-deftest rexel-test-opened-buffer-outlives-views ()
+  "A buffer `rexel-open-block' made stays when no tab has its block."
+  (rexel-test--with-block-buffer sent buf
+    (with-current-buffer buf (setq rexel--opened t))
+    (rexel--apply-view rexel--conn "k" '((label . "work") (windows . [])))
+    (should (buffer-live-p buf))
+    (let ((closed nil))
+      (let ((rexel-block-closed-functions
+             (list (lambda (b) (push (buffer-live-p b) closed)))))
+        (rexel--on-event rexel--conn
+                         (rexel-test--block-closed "k" "block:00000k")))
+      (should (equal '(t) closed))
+      (should-not (buffer-live-p buf))
+      (should-not (rexel-test--find "block.close" sent)))))
+
+(ert-deftest rexel-test-views-make-no-buffers-unless-wanted ()
+  "With `rexel-create-block-buffers' nil a view makes no buffer."
+  (rexel-test--with-fake-conn sent
+    (let ((rexel-create-block-buffers nil))
+      (cl-letf (((symbol-function 'rexel--ensure-block-buffer)
+                 (lambda (&rest _) (error "A view made a buffer"))))
+        (rexel--apply-view rexel--conn "k" (rexel-test--view "block:00000k"))
+        (should (equal "work" (alist-get "k" (rexel--conn-sessions rexel--conn)
+                                         nil nil #'equal)))))))
+
+(ert-deftest rexel-test-view-restreams-ended-opened-buffer ()
+  "A view streams an opened buffer's block again once its stream ended.
+This holds with `rexel-create-block-buffers' nil, when no view makes buffers."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          (rexel-create-block-buffers nil))
+      (rexel-test--with-attached-block conn
+        (setq rexel--opened t
+              rexel--data-state 'closed)
+        (remhash rexel--block-id (rexel--conn-blocks conn))
+        (rexel--apply-view conn "s" (rexel-test--view rexel--block-id))
+        (should (= 1 (rexel-test--count "data.connect" sent)))
+        (should (eq (current-buffer) (gethash rexel--block-id (rexel--conn-blocks conn))))
+        ;; Its stream now being opened, the next view leaves it.
+        (rexel--apply-view conn "s" (rexel-test--view rexel--block-id))
+        (should (= 1 (rexel-test--count "data.connect" sent)))))))
+
+(ert-deftest rexel-test-view-leaves-other-ended-buffers ()
+  "A view streams no ended buffer that `rexel-open-block' did not make."
+  (rexel-test--with-fake-conn sent
+    (let ((conn rexel--conn)
+          (rexel-create-block-buffers nil))
+      (rexel-test--with-attached-block conn
+        (setq rexel--data-state 'closed)
+        (rexel--apply-view conn "s" (rexel-test--view rexel--block-id))
+        (should (= 0 (rexel-test--count "data.connect" sent)))))))
+
+(ert-deftest rexel-test-view-restreams-opened-block-outside-tabs ()
+  "An ended opened buffer of a block in no tab streams it if the session has it."
+  (dolist (listed '(t nil))
+    (rexel-test--with-fake-conn sent
+      (let ((conn rexel--conn)
+            (rexel-create-block-buffers nil))
+        (rexel-test--with-attached-block conn
+          (setq rexel--opened t
+                rexel--data-state 'closed)
+          (rexel--apply-view conn "s" '((label . "work") (windows . [])))
+          (should (= 0 (rexel-test--count "data.connect" sent)))
+          (rexel-test--respond
+           conn (rexel-test--find "session.list_blocks" sent)
+           `((blocks . ,(vconcat
+                          '(((block_id . "block:other")))
+                          (and listed `(((block_id . ,rexel--block-id)
+                                            (placement . "detached"))))))))
+          (should (= (if listed 1 0) (rexel-test--count "data.connect" sent))))))))
+
+(ert-deftest rexel-test-open-block-makes-one-buffer ()
+  "`rexel-open-block' attaches, turns BUFFER into the terminal, and reuses it."
+  (rexel-test--with-fake-conn sent
+    (let* ((conn rexel--conn)
+           (mine (generate-new-buffer "rexel-test-open"))
+           (other (generate-new-buffer "rexel-test-open-other"))
+           (made nil)
+           (got nil))
+      (unwind-protect
+          (cl-letf (((symbol-function 'rexel--hosts)
+                     (lambda () '((nil "none") ("Far" "https://far"))))
+                    ((symbol-function 'rexel--connect)
+                     (lambda (host callback)
+                       (should (equal '(nil "none") host))
+                       (funcall callback conn)))
+                    ((symbol-function 'rexel--with-session)
+                     (lambda (_conn sid callback)
+                       (should (equal "k" sid))
+                       (funcall callback nil)))
+                    ((symbol-function 'rexel--attach-block-buffer)
+                     (lambda (c sid bid buffer)
+                       (push (list sid bid buffer) made)
+                       (puthash bid buffer (rexel--conn-blocks c))
+                       (with-current-buffer buffer
+                         (setq rexel--block-id bid rexel--data-state 'live))
+                       buffer)))
+            (rexel-open-block "k" "block:00000k" mine nil
+                              (lambda (buf) (push buf got)))
+            (should (equal (list (list "k" "block:00000k" mine)) made))
+            (should (buffer-local-value 'rexel--opened mine))
+            (rexel-open-block "k" "block:00000k" other nil
+                              (lambda (buf) (push buf got)))
+            (should (= 1 (length made)))
+            (should (equal (list mine mine) got))
+            (should-error (rexel-open-block "k" "block:00000k" nil "nowhere")
+                          :type 'user-error))
+        (kill-buffer mine)
+        (kill-buffer other)))))
 
 (defun rexel-test--block-closed (sid bid)
   "Return the event of block BID closing in session SID."
