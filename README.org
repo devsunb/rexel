@@ -639,6 +639,7 @@ the blocks of a session that is detached or destroyed (=kill-buffer-hook=).
 | =rexel-session-label-function=        | =nil=                      | Rewrites the label given to =rexel-new-session=              |
 | =rexel-buffer-name-function=          | =rexel-buffer-name-by-tab= | Names a block buffer, see [[*Sessions][Sessions]]                           |
 | =rexel-kill-buffer-action=            | =close=                    | What killing a block buffer does: =close=, =keep= or =ask=   |
+| =rexel-focus-selected-block=          | =t=                        | Focus a block on the server when its window is selected      |
 | =rexel-report-exit=                   | =t=                        | Which program exits the echo area reports (=failure=, =nil=) |
 | =rexel-undoable-close=                | =t=                        | Let =rexel-undo-close= reopen a block for a minute           |
 | =rexel-destroy-empty-sessions=        | =t=                        | Destroy a session when its last block closes                 |

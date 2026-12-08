@@ -163,6 +163,16 @@ running."
                  (const :tag "Keep the block running" keep)
                  (const :tag "Ask" ask)))
 
+(defcustom rexel-focus-selected-block t
+  "Whether selecting a window that shows a block focuses it on the server.
+The focused block's tab becomes the active one in the other Rex clients,
+such as the Rex app, and the server reports the focus change to the
+programs of the block and of the block that had the focus.  With nil the
+server's focus stays where the other clients left it; the block is still
+taken and sized, and ghostel still reports Emacs's own focus changes to
+the block's program."
+  :type 'boolean)
+
 (defcustom rexel-report-exit t
   "Which exits of a block's program are reported in the echo area.
 With t every exit is, with `failure' only one whose status is not 0, and
@@ -1886,14 +1896,16 @@ ran no query follows `rexel-kill-buffer-action', `ask' keeping the block."
 
 (defun rexel--window-selected (window)
   "Focus the block on the server when WINDOW showing it is selected.
-This also makes the block's tab the active one in other Rex clients.
+This also makes the block's tab the active one in other Rex clients;
+`rexel-focus-selected-block' nil leaves the server's focus alone.
 With the keyboard focus, or when Emacs cannot tell as on a terminal that
 does not report it, take the block and size it too."
   (when (and (eq window (selected-window)) (rexel--ready-p rexel--conn))
-    (rexel--request rexel--conn "session.focus_block"
-                    `((session_id . ,rexel--session-id)
-                      (block_id . ,rexel--block-id))
-                    #'ignore)
+    (when rexel-focus-selected-block
+      (rexel--request rexel--conn "session.focus_block"
+                      `((session_id . ,rexel--session-id)
+                        (block_id . ,rexel--block-id))
+                      #'ignore))
     (when (ghostel-buffer-focused-p (current-buffer))
       (rexel--sync-size window))))
 

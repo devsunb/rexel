@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 - `rexel-report-exit` chooses which exits of a block's program are
   reported in the echo area: every one, only a status other than 0
   (`failure`), or none.
+- `rexel-focus-selected-block` set to `nil` keeps a selected window from
+  focusing its block on the server, so the Rex app's active tab stays
+  where it was.
 
 ### Fixed
 - A terminal no longer stays at the size of windows that shrank and grew

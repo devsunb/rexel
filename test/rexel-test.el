@@ -1814,6 +1814,19 @@ Reports notify."
           (should (equal '("session.own_block" "session.focus_block")
                          (mapcar (lambda (o) (alist-get 'method o)) sent))))))))
 
+(ert-deftest rexel-test-selected-window-can-leave-server-focus ()
+  "With `rexel-focus-selected-block' nil a selected block is taken, not focused."
+  (rexel-test--with-fake-conn sent
+    (setq rexel--data-state 'live)
+    (let ((rexel-focus-selected-block nil)
+          (window (selected-window)))
+      (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t))
+                ((symbol-function 'ghostel-fit-window) (rexel-test--fit '(80 . 24))))
+        (set-window-buffer window (current-buffer))
+        (rexel--window-selected window)
+        (should (equal '("session.own_block")
+                       (mapcar (lambda (o) (alist-get 'method o)) sent)))))))
+
 (ert-deftest rexel-test-focused-frame-takes-its-selected-block ()
   "A frame that gets the focus takes the block in its selected window, once."
   (rexel-test--with-fake-conn sent
