@@ -2345,6 +2345,7 @@ after `rexel--max-message-bytes' passes through as output."
              (rows (alist-get 'rows msg)))
          (when (and (natnump cols) (natnump rows) (> cols 0) (> rows 0))
            (ghostel-set-size (cons cols rows))
+           (rexel--size-applied)
            (force-mode-line-update))))
       ("child_exited"
        (message "rexel: %s: program exited with status %s"
@@ -2374,6 +2375,18 @@ echoes the size."
           rexel--size-take (or rexel--size-take
                                (ghostel-buffer-focused-p (current-buffer))))
     (rexel--send-size (current-buffer))))
+
+(defun rexel--size-applied ()
+  "Ask for the size the windows want now, unless it was the last one asked.
+ghostel passes a size on only when its windows differ from the terminal.
+Windows that shrank and grew back before the server answered asked for
+nothing the second time, as the terminal had the old size still.  Like
+ghostel, a minibuffer that only takes rows asks for nothing."
+  (when-let* ((size (ghostel-window-size)))
+    (unless (or (equal size rexel--requested-size)
+                (and (active-minibuffer-window)
+                     (eql (car size) (car rexel--requested-size))))
+      (rexel--resize size))))
 
 (defun rexel--sync-size (&optional window)
   "Take this block and size it to the windows showing it, if any.

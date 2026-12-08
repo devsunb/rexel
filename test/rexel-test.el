@@ -1678,6 +1678,29 @@ Reports notify."
         (rexel--handle-message "{\"type\":\"resize\"}"))
       (should (equal '((100 . 30)) sizes)))))
 
+(ert-deftest rexel-test-resize-message-asks-for-the-windows-size ()
+  "A size applied after the windows changed again is followed by theirs."
+  (rexel-test--with-fake-conn sent
+    (setq rexel--data-state 'live)
+    (let ((want '(80 . 10)))
+      (cl-letf (((symbol-function 'ghostel-set-size) #'ignore)
+                ((symbol-function 'ghostel-window-size) (lambda () want)))
+        ;; The windows shrank, and grew back before the server answered.
+        (rexel--resize want)
+        (setq want '(80 . 24))
+        (rexel-test--respond rexel--conn (car sent))
+        (should (= 1 (length sent)))
+        (rexel--handle-message "{\"type\":\"resize\",\"cols\":80,\"rows\":10}")
+        (should (= 2 (length sent)))
+        (should (equal '((columns . 80) (rows . 24))
+                       (alist-get 'args (alist-get 'payload (car sent)))))
+        (rexel-test--respond rexel--conn (car sent))
+        ;; Another client's size is left alone, and so is a hidden block.
+        (rexel--handle-message "{\"type\":\"resize\",\"cols\":120,\"rows\":40}")
+        (setq want nil)
+        (rexel--handle-message "{\"type\":\"resize\",\"cols\":80,\"rows\":10}")
+        (should (= 2 (length sent)))))))
+
 (ert-deftest rexel-test-end-stream-notes-reason-once ()
   "An ended stream notes the reason in the terminal, a closed one does not."
   (with-temp-buffer

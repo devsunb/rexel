@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- A terminal no longer stays at the size of windows that shrank and grew
+  back before the server answered, as a popup that goes at once makes
+  them.
+
 ## [0.7.0] — 2026-11-30
 
 ### Added
