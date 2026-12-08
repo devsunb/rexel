@@ -163,6 +163,14 @@ running."
                  (const :tag "Keep the block running" keep)
                  (const :tag "Ask" ask)))
 
+(defcustom rexel-report-exit t
+  "Which exits of a block's program are reported in the echo area.
+With t every exit is, with `failure' only one whose status is not 0, and
+with nil none is."
+  :type '(choice (const :tag "Every exit" t)
+                 (const :tag "Only a status other than 0" failure)
+                 (const :tag "None" nil)))
+
 (defcustom rexel-undoable-close t
   "Whether `rexel-undo-close' can reopen a block closed from Emacs.
 The server then keeps a closed block's program running for about a minute,
@@ -2351,8 +2359,12 @@ after `rexel--max-message-bytes' passes through as output."
            (rexel--size-applied)
            (force-mode-line-update))))
       ("child_exited"
-       (message "rexel: %s: program exited with status %s"
-                (buffer-name) (alist-get 'exit_code msg))))))
+       (let ((status (alist-get 'exit_code msg)))
+         (when (if (eq rexel-report-exit 'failure)
+                   (not (eql status 0))
+                 rexel-report-exit)
+           (message "rexel: %s: program exited with status %s"
+                    (buffer-name) status)))))))
 
 
 ;;; Sizing

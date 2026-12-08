@@ -4262,5 +4262,21 @@ passed on.  Return (PROMPTS . METHODS), the methods oldest first."
           (should-not (rexel-block-buffer "lookup:none"))
           (should-not (rexel-block-buffer nil)))))))
 
+(ert-deftest rexel-test-report-exit ()
+  "`rexel-report-exit' chooses which program exits are reported."
+  (let (shown)
+    (cl-letf (((symbol-function 'message)
+               (lambda (format &rest args)
+                 (push (apply #'format format args) shown))))
+      (with-temp-buffer
+        (dolist (case '((t 0 t) (t 1 t) (failure 0 nil) (failure 1 t)
+                        (nil 0 nil) (nil 1 nil)))
+          (setq shown nil)
+          (let ((rexel-report-exit (nth 0 case)))
+            (rexel--handle-message
+             (format "{\"type\":\"child_exited\",\"exit_code\":%d}"
+                     (nth 1 case))))
+          (should (eq (and shown t) (nth 2 case))))))))
+
 (provide 'rexel-test)
 ;;; rexel-test.el ends here

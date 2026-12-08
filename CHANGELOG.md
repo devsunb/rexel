@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `rexel-report-exit` chooses which exits of a block's program are
+  reported in the echo area: every one, only a status other than 0
+  (`failure`), or none.
+
 ### Fixed
 - A terminal no longer stays at the size of windows that shrank and grew
   back before the server answered, as a popup that goes at once makes
