@@ -679,8 +679,8 @@ CALLBACK is not called."
                                               (rexel--conn-name conn)
                                               (error-message-string err))))))))))
 
-(defun rexel--busy-request (conn sid method payload callback)
-  "Call METHOD with PAYLOAD on CONN as `rexel--request' does.
+(defun rexel--busy-request (conn sid method payload callback &optional owed)
+  "Call METHOD with PAYLOAD on CONN as `rexel--request' does, with OWED.
 Until CALLBACK returns, session SID is not destroyed for being empty."
   (rexel--request
    conn method payload
@@ -688,7 +688,8 @@ Until CALLBACK returns, session SID is not destroyed for being empty."
      (unwind-protect
          (funcall callback result err)
        (setf (rexel--conn-busy conn)
-             (cl-delete sid (rexel--conn-busy conn) :test #'equal :count 1)))))
+             (cl-delete sid (rexel--conn-busy conn) :test #'equal :count 1))))
+   owed)
   (push sid (rexel--conn-busy conn)))
 
 (defun rexel--session-request (conn sid method callback)
@@ -1296,17 +1297,21 @@ block of it.")
   '(display-buffer-same-window (inhibit-same-window . nil) (category . comint))
   "The `display-buffer' action ghostel's own commands show a terminal with.")
 
-(defun rexel--attach (conn sid callback)
-  "Attach CONN to session SID, apply its view and call CALLBACK with it."
+(defun rexel--attach (conn sid callback &optional on-error)
+  "Attach CONN to session SID, apply its view and call CALLBACK with it.
+An error goes to ON-ERROR, with the error object, also when CONN closes
+before the answer; without ON-ERROR it is shown as a message."
   (rexel--request
    conn "session.attach" `((session_id . ,sid))
    (lambda (result err)
-     (if err
-         (message "rexel: session.attach: %s" (rexel--error-string err))
-       (let ((view (alist-get 'view result)))
-         (rexel--apply-view conn sid view)
-         (rexel--forward-close-leftovers conn sid)
-         (funcall callback view))))))
+     (cond
+      ((and err on-error) (funcall on-error err))
+      (err (message "rexel: session.attach: %s" (rexel--error-string err)))
+      (t (let ((view (alist-get 'view result)))
+           (rexel--apply-view conn sid view)
+           (rexel--forward-close-leftovers conn sid)
+           (funcall callback view)))))
+   (and on-error t)))
 
 (defun rexel--attach-session (conn sid &optional display)
   "Attach CONN to session SID and show it as DISPLAY says.
@@ -1315,14 +1320,19 @@ DISPLAY is a value of `rexel-attach-display'; nil shows the focused block."
                  (lambda (view)
                    (rexel--show-attached conn sid view display))))
 
-(defun rexel--with-session (conn sid callback)
+(defun rexel--with-session (conn sid callback &optional on-error)
   "Call CALLBACK with the view of session SID on CONN, attaching if needed.
-The server answers nothing about a session that is being reattached."
-  (cond ((member sid (rexel--conn-attaching conn))
-         (message "rexel: the session is still being reattached"))
-        ((assoc sid (rexel--conn-sessions conn))
-         (rexel--with-view conn sid callback))
-        (t (rexel--attach conn sid callback))))
+The server answers nothing about a session that is being reattached.
+Without ON-ERROR a failure is shown as a message; with it, ON-ERROR gets
+an error object for it, as `rexel--with-view' says."
+  (cond ((not (member sid (rexel--conn-attaching conn)))
+         (if (assoc sid (rexel--conn-sessions conn))
+             (rexel--with-view conn sid callback on-error)
+           (rexel--attach conn sid callback on-error)))
+        (on-error
+         (funcall on-error '((code . "session_reattaching")
+                             (message . "The session is still being reattached"))))
+        (t (message "rexel: the session is still being reattached"))))
 
 (defun rexel--show-attached (conn sid view display)
   "Show session SID's VIEW on CONN as DISPLAY, a `rexel-attach-display' value."
@@ -1357,17 +1367,25 @@ same read, and a quit out of it drops them."
                  (rexel--unwatched
                   (lambda () (condition-case nil (funcall function) (quit nil)))))))
 
-(defun rexel--with-view (conn sid callback)
+(defun rexel--with-view (conn sid callback &optional on-error)
   "Fetch session SID's view on CONN, apply it and call CALLBACK with it.
-A session detached meanwhile is left alone."
+A session detached meanwhile is left alone.  Without ON-ERROR an error
+is shown as a message.  With it, ON-ERROR gets the error object instead
+of CALLBACK, also when CONN closes before the answer, and one whose code
+is \"session_detached\" for a session detached meanwhile."
   (rexel--busy-request
    conn sid "session.view" `((session_id . ,sid))
    (lambda (view err)
      (cond
+      ((and err on-error) (funcall on-error err))
       (err (message "rexel: session.view: %s" (rexel--error-string err)))
       ((assoc sid (rexel--conn-sessions conn))
        (rexel--apply-view conn sid view)
-       (funcall callback view))))))
+       (funcall callback view))
+      (on-error
+       (funcall on-error '((code . "session_detached")
+                           (message . "The session was detached"))))))
+   (and on-error t)))
 
 (defun rexel--tab-again (conn sid tab-id callback)
   "Call CALLBACK with session SID's current view on CONN and tab TAB-ID in it."
@@ -2989,6 +3007,53 @@ not called."
                                 "Cannot reach the Rex server %s"
                                 (or (car server) (cadr server))))))))
 
+(defun rexel-transfer-window (session-id window-id target &optional callback host)
+  "Move the tab WINDOW-ID of session SESSION-ID to session TARGET.
+A tab is what the Rex API calls a window.  HOST is the label of the
+server as `rexel-host' returns it, nil for this machine's.  The server
+is connected to first, unless it is, and TARGET attached to.
+
+This is the Rex API's `session.transfer_window' as `rexel-request' would
+call it, but the buffers of the tab's blocks stay: they stop streaming
+until the answer, and then stream again from TARGET.  Called so, Rex's
+`block_closed' for the blocks in SESSION-ID would kill them as ended,
+after `rexel-block-closed-functions'.  The tab moves without the focus:
+TARGET's active tab stays.
+
+CALLBACK is called once, as by `rexel-request', with the result and the
+error object of the move, or with the error that kept it from being
+asked: the server cannot be reached, TARGET cannot be attached, or the
+view of SESSION-ID cannot be read.  Without CALLBACK an error is shown
+as a message.
+
+Signal an error for a server that is not listed or cannot be dialled.
+CALLBACK is then not called."
+  (let* ((callback (or callback (rexel--error-reporter "session.transfer_window")))
+         (fail (lambda (err) (funcall callback nil err)))
+         (server (rexel--host-server host)))
+    (rexel--connect
+     server
+     (lambda (conn)
+       (rexel--with-session
+        conn target
+        (lambda (_view)
+          (rexel--request
+           conn "session.view" `((session_id . ,session-id))
+           (lambda (view err)
+             (if err
+                 (funcall fail err)
+               ;; A tab the view lacks is left to the server to refuse.
+               (let ((tab (seq-find (lambda (w) (equal (alist-get 'window_id w) window-id))
+                                    (alist-get 'windows view))))
+                 (rexel--transfer-tab conn session-id window-id
+                                      (and tab (rexel--tab-block-ids tab))
+                                      target nil callback t))))
+           t))
+        fail))
+     (lambda ()
+       (funcall fail (rexel--closed-error "Cannot reach the Rex server %s"
+                                          (or (car server) (cadr server))))))))
+
 (defconst rexel--event-scopes '("session" "all")
   "The event scopes of `session.attach_all', each wider than the one before.
 \"session\" leaves out the events of blocks, such as a program's status,
@@ -3698,10 +3763,9 @@ Call CALLBACK with its ID.  An empty LABEL is left to the server."
 
 (defun rexel--move-tab (conn sid bid target &optional created)
   "Move the tab of block BID in session SID on CONN to session TARGET.
-CONN attaches to TARGET first, so that the blocks come over owned by it.
-The buffers of the tab's blocks stop streaming until the answer, and
-then stream again from TARGET.  TARGET is destroyed if the move fails
-and CREATED says it was made for the move."
+CONN attaches to TARGET first, so that the blocks come over owned by it,
+and the tab is TARGET's active one after the move.  TARGET is destroyed
+if the move fails and CREATED says it was made for the move."
   (rexel--with-session
    conn target
    (lambda (_view)
@@ -3709,56 +3773,79 @@ and CREATED says it was made for the move."
       conn sid
       (lambda (view)
         (if-let* ((tab (rexel--block-tab view bid)))
-            (let* ((bids (mapcar (lambda (entry) (alist-get 'block_id (car entry)))
-                                 (rexel--tab-terminal-blocks tab)))
-                   (bufs (seq-filter #'buffer-live-p
-                                     (mapcar (lambda (b)
-                                               (gethash b (rexel--conn-blocks conn)))
-                                             bids))))
-              (setf (rexel--conn-moving conn)
-                    (append (mapcar (lambda (b) (cons b target)) bids)
-                            (rexel--conn-moving conn)))
-              ;; The server ends the streams.  Out of the table, a block's
-              ;; `block_closed' in SID leaves its buffer, and the next view
-              ;; that lists the block streams the closed buffer again.
-              (dolist (buf bufs)
-                (with-current-buffer buf
-                  (remhash rexel--block-id (rexel--conn-blocks conn))
-                  (rexel--close-stream)))
-              (rexel--busy-request
-               conn target "session.transfer_window"
-               `((session_id . ,sid) (window_id . ,(alist-get 'window_id tab))
-                 (to_session_id . ,target) (focus . t))
-               (lambda (result err)
-                 (setf (rexel--conn-moving conn)
-                       (seq-remove (lambda (m) (member (car m) bids))
-                                   (rexel--conn-moving conn)))
-                 (if err
-                     (progn
-                       (message "rexel: session.transfer_window: %s"
-                                (rexel--error-string err))
-                       (when created
-                         (rexel--session-request conn target "session.destroy" #'ignore))
-                       (rexel--schedule-view-refresh conn sid))
-                   ;; Views older than the move are not applied.
-                   (pcase-dolist (`(,s . ,revision)
-                                  `((,sid . ,(alist-get 'revision result))
-                                    (,target . ,(alist-get 'to_revision result))))
-                     (when (and revision (assoc s (rexel--conn-sessions conn)))
-                       (cl-callf (lambda (applied) (max revision (or applied 0)))
-                           (alist-get s (rexel--conn-revisions conn) nil nil #'equal))))
-                   (dolist (buf bufs)
-                     (when (buffer-live-p buf)
-                       (with-current-buffer buf
-                         (setq rexel--session-id target))))
-                   (rexel--forwards-move (mapcan #'rexel--buffer-forwards bufs) target)
-                   (rexel--schedule-view-refresh conn target)
-                   (when rexel-destroy-empty-sessions
-                     (rexel--destroy-if-empty conn sid)))
-                 (mapc #'rexel--flush-out (seq-filter #'buffer-live-p bufs)))))
+            (rexel--transfer-tab
+             conn sid (alist-get 'window_id tab) (rexel--tab-block-ids tab) target t
+             (lambda (_result err)
+               (when err
+                 (message "rexel: session.transfer_window: %s"
+                          (rexel--error-string err))
+                 (when created
+                   (rexel--session-request conn target "session.destroy" #'ignore)))))
           (message "rexel: the Rex block is in no tab")
           (when created
             (rexel--session-request conn target "session.destroy" #'ignore))))))))
+
+(defun rexel--tab-block-ids (tab)
+  "Return the IDs of TAB's terminal blocks."
+  (mapcar (lambda (entry) (alist-get 'block_id (car entry)))
+          (rexel--tab-terminal-blocks tab)))
+
+(defun rexel--transfer-tab (conn sid window bids target focus callback &optional owed)
+  "Move the tab WINDOW of session SID on CONN to session TARGET.
+BIDS are the IDs of its terminal blocks, and CONN is attached to TARGET.
+FOCUS non-nil makes the tab TARGET's active one.  The buffers of BIDS
+stop streaming until the answer, out of CONN's table of blocks: Rex
+closes the blocks in SID, and their `block_closed' would kill them.  A
+move done leaves them to TARGET, whose next view streams them again; a
+refused one streams them from SID again.  CALLBACK is then called with
+the result and the error object, one of them nil.  With OWED it is also
+called should CONN close first, as `rexel--request' says; the view of
+whichever session has the blocks then streams them again."
+  (let ((bufs (seq-filter #'buffer-live-p
+                          (mapcar (lambda (b) (gethash b (rexel--conn-blocks conn)))
+                                  bids))))
+    (setf (rexel--conn-moving conn)
+          (append (mapcar (lambda (b) (cons b target)) bids)
+                  (rexel--conn-moving conn)))
+    ;; The server ends the streams.  Out of the table, a block's
+    ;; `block_closed' in SID leaves its buffer, and the next view
+    ;; that lists the block streams the closed buffer again.
+    (dolist (buf bufs)
+      (with-current-buffer buf
+        (remhash rexel--block-id (rexel--conn-blocks conn))
+        (rexel--close-stream)))
+    (rexel--busy-request
+     conn target "session.transfer_window"
+     `((session_id . ,sid) (window_id . ,window)
+       (to_session_id . ,target) (focus . ,(if focus t :false)))
+     (lambda (result err)
+       (setf (rexel--conn-moving conn)
+             (seq-remove (lambda (m) (member (car m) bids))
+                         (rexel--conn-moving conn)))
+       (cond
+        ;; The close took the moves, see `rexel--on-control-close'.
+        ((equal (alist-get 'code err) "connection_closed"))
+        (err (rexel--schedule-view-refresh conn sid))
+        (t
+         ;; Views older than the move are not applied.
+         (pcase-dolist (`(,s . ,revision)
+                        `((,sid . ,(alist-get 'revision result))
+                          (,target . ,(alist-get 'to_revision result))))
+           (when (and revision (assoc s (rexel--conn-sessions conn)))
+             (cl-callf (lambda (applied) (max revision (or applied 0)))
+                 (alist-get s (rexel--conn-revisions conn) nil nil #'equal))))
+         (dolist (buf bufs)
+           (when (buffer-live-p buf)
+             (with-current-buffer buf
+               (setq rexel--session-id target))))
+         (rexel--forwards-move (mapcan #'rexel--buffer-forwards bufs) target)
+         (rexel--schedule-view-refresh conn target)
+         (when rexel-destroy-empty-sessions
+           (rexel--destroy-if-empty conn sid))))
+       (unwind-protect
+           (funcall callback result err)
+         (mapc #'rexel--flush-out (seq-filter #'buffer-live-p bufs))))
+     owed)))
 
 (defun rexel--read-session ()
   "Return (CONN . SID) of the current block, else of a chosen attached session."

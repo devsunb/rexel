@@ -25,6 +25,11 @@ All notable changes to this project will be documented in this file.
   Packages watch a server apart, each as its own owner, and each asks
   for the scope of events it needs: `"all"` adds the events of blocks,
   such as a program's status, title and exit.
+- `rexel-transfer-window` moves a tab to another session for a package
+  that keeps its own model of the sessions.  The buffers of the tab's
+  blocks stay and stream from the new session, where
+  `session.transfer_window` called with `rexel-request` had them
+  killed as blocks that ended.
 
 ### Fixed
 - A terminal no longer stays at the size of windows that shrank and grew

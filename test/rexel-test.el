@@ -4524,6 +4524,116 @@ It is the only connection, and the objects sent on it collect in SENT."
       (should-not (rexel--conn-on-fail conn))
       (should (= 1 (length got))))))
 
+;;; Moving a tab for another package
+
+(defmacro rexel-test--transferring (conn sent buf got &rest body)
+  "Run BODY with BUF a streaming buffer of block \"block:00000k\" in session \"k\".
+CONN is the only connection, ready, with the objects sent on it in SENT,
+and GOT the answers of the callbacks, newest first.  The refresh timers
+BODY leaves are cancelled."
+  (declare (indent 4))
+  `(rexel-test--with-api-conn ,conn ,sent
+     (let ((,buf (generate-new-buffer "rexel-test-block"))
+           (,got nil))
+       (with-current-buffer ,buf
+         (setq rexel--conn ,conn rexel--session-id "k"
+               rexel--block-id "block:00000k" rexel--data-state 'live
+               rexel--opened t))
+       (puthash "block:00000k" ,buf (rexel--conn-blocks ,conn))
+       (setf (alist-get "k" (rexel--conn-sessions ,conn) nil nil #'equal) "work")
+       (unwind-protect (progn ,@body)
+         (pcase-dolist (`(,_ . ,timer) (rexel--conn-refresh-timers ,conn))
+           (cancel-timer timer))
+         (rexel--discard-buffer ,buf)))))
+
+(defmacro rexel-test--transfer-asked (conn sent got)
+  "Call `rexel-transfer-window' and answer until it asks the move on CONN.
+SENT has the objects sent, and the callback pushes its answer to GOT.
+Return the `session.transfer_window' request."
+  `(progn
+     (rexel-transfer-window "k" "window:1" "t"
+                            (lambda (result err) (push (list result err) ,got)))
+     (let ((attach (car ,sent)))
+       (should (equal '("session.attach" ((session_id . "t")))
+                      (list (alist-get 'method attach) (alist-get 'payload attach))))
+       (rexel-test--answer ,conn attach '((view . ((label . "dest"))))))
+     (let ((view (car ,sent)))
+       (should (equal '("session.view" ((session_id . "k")))
+                      (list (alist-get 'method view) (alist-get 'payload view))))
+       (rexel-test--answer ,conn view (rexel-test--tab-view "work" "block:00000k")))
+     (car ,sent)))
+
+(ert-deftest rexel-test-transfer-window ()
+  "`rexel-transfer-window' keeps the tab's buffers and answers once.
+The target is attached first.  The buffers stop streaming until the
+answer, and a `block_closed' of the old session spares them and runs no
+hook.  The answer leaves them to the target.  The focus stays."
+  (rexel-test--transferring conn sent buf got
+    (let* ((closed nil)
+           (rexel-block-closed-functions (list (lambda (b) (push b closed))))
+           (transfer (rexel-test--transfer-asked conn sent got)))
+      (should (equal "session.transfer_window" (alist-get 'method transfer)))
+      (should (equal '((session_id . "k") (window_id . "window:1")
+                       (to_session_id . "t") (focus . :false))
+                     (alist-get 'payload transfer)))
+      (should (eq 'closed (buffer-local-value 'rexel--data-state buf)))
+      (should-not (gethash "block:00000k" (rexel--conn-blocks conn)))
+      (rexel--on-event conn (rexel-test--block-closed "k" "block:00000k"))
+      (should (buffer-live-p buf))
+      (should-not closed)
+      (should-not got)
+      (rexel-test--answer conn transfer '((revision . 3) (to_revision . 4)))
+      (should (equal '((((revision . 3) (to_revision . 4)) nil)) got))
+      (should (equal "t" (buffer-local-value 'rexel--session-id buf)))
+      (should-not (rexel--conn-moving conn))
+      (should (assoc "t" (rexel--conn-refresh-timers conn))))))
+
+(ert-deftest rexel-test-transfer-window-fails-once ()
+  "Each failure of `rexel-transfer-window' answers its callback once.
+A refused move streams the buffers from the old session again; a
+connection that closes first leaves them to whichever session has them."
+  ;; The target cannot be attached.
+  (rexel-test--transferring conn sent _buf got
+    (rexel-transfer-window "k" "window:1" "t"
+                           (lambda (result err) (push (list result err) got)))
+    (rexel-test--answer conn (car sent) nil
+                        '((code . "session_not_found") (message . "gone")))
+    (should (equal '((nil ((code . "session_not_found") (message . "gone")))) got))
+    (should-not (rexel-test--find "session.view" sent))
+    (should-not (rexel-test--find "session.transfer_window" sent)))
+  ;; The move is refused.
+  (rexel-test--transferring conn sent buf got
+    (let ((transfer (rexel-test--transfer-asked conn sent got)))
+      (rexel-test--answer conn transfer nil '((code . "conflict") (message . "no")))
+      (should (equal '((nil ((code . "conflict") (message . "no")))) got))
+      (should (equal "k" (buffer-local-value 'rexel--session-id buf)))
+      (should-not (rexel--conn-moving conn))
+      (should (assoc "k" (rexel--conn-refresh-timers conn)))))
+  ;; The connection closes before the answer.
+  (rexel-test--transferring conn sent buf got
+    (rexel-test--transfer-asked conn sent got)
+    (let ((rexel--conns (list conn)))
+      (cl-letf (((symbol-function 'message) #'ignore))
+        (rexel--on-control-close conn))
+      (cancel-timer (rexel--conn-timer conn)))
+    (should (= 1 (length got)))
+    (should (equal "connection_closed" (alist-get 'code (cadr (car got)))))
+    (should (equal "t" (buffer-local-value 'rexel--session-id buf)))
+    (should (buffer-live-p buf))))
+
+(ert-deftest rexel-test-transfer-window-unreachable ()
+  "A server that cannot be reached answers `rexel-transfer-window' once."
+  (let* ((conn (rexel--make-conn :endpoints (list "none")))
+         (rexel--conns (list conn))
+         (got nil))
+    (cl-letf (((symbol-function 'rexel--reconnect) #'ignore)
+              ((symbol-function 'rexel--send) #'ignore))
+      (rexel-transfer-window "k" "window:1" "t"
+                             (lambda (result err) (push (list result err) got)))
+      (rexel--fail-waiters conn)
+      (should (= 1 (length got)))
+      (should (equal "connection_closed" (alist-get 'code (cadr (car got))))))))
+
 (ert-deftest rexel-test-event-functions ()
   "Each event goes to `rexel-event-functions' after rexel handles it."
   (rexel-test--with-api-conn conn sent
